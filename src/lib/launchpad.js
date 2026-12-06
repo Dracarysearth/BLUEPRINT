@@ -1,6 +1,5 @@
 import {
   AMMORA_FEE_POLICY_VERSION,
-  AmmoraSwapClient,
   DammV2Client,
   ammConcentratedPositionManagerV3Abi,
   buildClaimFeeVaultFor,
@@ -50,6 +49,18 @@ function assertAddress(value, label) {
 
 function curveClient(client, curve) {
   return new AmmoraV4LaunchCurveClient(client, assertAddress(curve, 'Curve address'), core);
+}
+
+// Concentrated ARL pool client. The same construction is used for LP fee claims and pool swaps.
+function poolClient(client, poolAddress) {
+  return new DammV2Client(
+    client, poolAddress, 'concentrated', launch.concentratedFactory,
+    launch.concentratedPositionManager,
+    {
+      deploymentSource: createAmmoraDeploymentSource([deployment]),
+      factoryProfiles: giwaSepoliaAutoRoutePoolProfiles,
+    },
+  );
 }
 
 
@@ -686,45 +697,70 @@ export async function executeCurveMigration(snapshot, account) {
 }
 
 
-export async function quoteGraduatedPool(snapshot, side, amountText, account) {
-  assertAddress(account, 'Wallet address');
+function poolErrorMessage(error) {
+  const text = String(error?.message ?? error);
+  if (/PriceRangeViolation/i.test(text)) return 'The pool has no liquidity left on this side of its price range.';
+  if (/InsufficientLiquidity|ZeroLiquidity/i.test(text)) return 'The pool does not have enough liquidity for this amount.';
+  return error?.shortMessage || text.split('\n')[0];
+}
+
+/**
+ * ARL pool swaps are planned by the SDK's concentrated-pool client (`planSwapExactInput`). A plan only
+ * describes the call, so a quote works even when the wallet does not yet hold the input token.
+ */
+async function planPoolSwap(client, pool, tokenIn, amountIn, recipient) {
+  let plan;
+  try {
+    plan = await pool.planSwapExactInput({
+      tokenIn,
+      amountIn,
+      slippageBps: SLIPPAGE_BPS,
+      recipient,
+      deadline: await chainDeadline(client),
+    });
+  } catch (error) {
+    throw new Error(poolErrorMessage(error));
+  }
+  if (plan.quote.minimumAmountOut <= 0n) throw new Error('Minimum output rounds to zero; increase the order size or do not trade.');
+  return plan;
+}
+
+function poolSwapContext(snapshot, side, amountText) {
   if (Number(snapshot.state.status) !== 3 || snapshot.state.canonicalPool === zeroAddress) {
     throw new Error('The selected curve has no confirmed canonical ARL pool.');
   }
   const isSell = side === 'sell';
-  const tokenIn = isSell ? snapshot.state.baseToken : snapshot.state.quoteToken;
   const inputDecimals = isSell ? snapshot.baseDecimals : snapshot.quoteDecimals;
   const amountIn = parseUnits(String(amountText).trim(), inputDecimals);
   if (amountIn <= 0n) throw new Error('Trade amount must be positive.');
-  const client = getPublicClient();
-  const swaps = await AmmoraSwapClient.create(client, {
-    deploymentCatalog: { [CHAIN_ID]: deployment },
-  });
-  const prepared = await swaps.prepareExactIn({
-    model: 'concentrated',
-    pool: snapshot.state.canonicalPool,
-    tokenIn,
-    inputAsset: 'erc20',
-    amountIn,
-    payer: account,
-    recipient: account,
-    slippageBps: 100,
-    executionMode: 'direct-wallet',
-  });
-  const output = await Promise.all([
-    client.readContract({ address: prepared.quote.tokenOut, abi: erc20Abi, functionName: 'symbol' }),
-    client.readContract({ address: prepared.quote.tokenOut, abi: erc20Abi, functionName: 'decimals' }),
-  ]);
   return {
+    isSell,
     amountIn,
     inputDecimals,
+    tokenIn: isSell ? snapshot.state.baseToken : snapshot.state.quoteToken,
+    tokenOut: isSell ? snapshot.state.quoteToken : snapshot.state.baseToken,
     inputSymbol: isSell ? snapshot.baseSymbol : snapshot.quoteSymbol,
-    expectedAmountOut: prepared.quote.expectedAmountOut,
-    minimumAmountOut: prepared.quote.minimumAmountOut,
-    outputSymbol: output[0],
-    outputDecimals: output[1],
-    quoteBlockNumber: String(prepared.quote.quoteBlockNumber),
-    approvalCount: prepared.approvalRequirements.length,
+    outputSymbol: isSell ? snapshot.quoteSymbol : snapshot.baseSymbol,
+    outputDecimals: isSell ? snapshot.quoteDecimals : snapshot.baseDecimals,
+  };
+}
+
+export async function quoteGraduatedPool(snapshot, side, amountText, account) {
+  assertAddress(account, 'Wallet address');
+  const context = poolSwapContext(snapshot, side, amountText);
+  const client = getPublicClient();
+  const pool = poolClient(client, snapshot.state.canonicalPool);
+  const plan = await planPoolSwap(client, pool, context.tokenIn, context.amountIn, account);
+  return {
+    amountIn: context.amountIn,
+    inputDecimals: context.inputDecimals,
+    inputSymbol: context.inputSymbol,
+    expectedAmountOut: plan.quote.amountOut,
+    minimumAmountOut: plan.quote.minimumAmountOut,
+    outputSymbol: context.outputSymbol,
+    outputDecimals: context.outputDecimals,
+    quoteBlockNumber: String(await client.getBlockNumber()),
+    approvalCount: (plan.approvalRequirements ?? []).length,
   };
 }
 
@@ -735,38 +771,46 @@ export async function executeGraduatedPoolSwap(snapshot, side, amountText, accou
   if (Number(fresh.state.status) !== 3 || fresh.state.canonicalPool.toLowerCase() !== snapshot.state.canonicalPool.toLowerCase()) {
     throw new Error('The curve or canonical pool changed after review. Inspect the curve again.');
   }
-  const isSell = side === 'sell';
-  const tokenIn = isSell ? fresh.state.baseToken : fresh.state.quoteToken;
-  const inputDecimals = isSell ? fresh.baseDecimals : fresh.quoteDecimals;
-  const amountIn = parseUnits(String(amountText).trim(), inputDecimals);
-  if (amountIn <= 0n) throw new Error('Trade amount must be positive.');
+  const context = poolSwapContext(fresh, side, amountText);
   const client = getPublicClient();
   const walletClient = createConnectedWalletClient(account);
-  if (!isSell) await ensureWethBalance(client, walletClient, account, tokenIn, amountIn);
-  const swaps = await AmmoraSwapClient.create(client, {
-    deploymentCatalog: { [CHAIN_ID]: deployment },
-  });
-  const prepared = await swaps.prepareExactIn({
-    model: 'concentrated',
-    pool: fresh.state.canonicalPool,
-    tokenIn,
-    inputAsset: 'erc20',
-    amountIn,
-    payer: account,
-    recipient: account,
-    slippageBps: 100,
-    executionMode: 'direct-wallet',
-  });
+  const pool = poolClient(client, fresh.state.canonicalPool);
+
+  // Plan first: if the pool cannot fill the order, fail before any wrap or approval prompt.
+  let plan = await planPoolSwap(client, pool, context.tokenIn, context.amountIn, account);
+  if (!context.isSell) await ensureWethBalance(client, walletClient, account, context.tokenIn, context.amountIn);
+  await ensureAllowances(client, walletClient, account, plan.approvalRequirements ?? []);
+
+  // Re-plan against fresh state after any wrap or approval; never sign stale calldata.
+  plan = await planPoolSwap(client, pool, context.tokenIn, context.amountIn, account);
+  for (const requirement of plan.approvalRequirements ?? []) {
+    const current = await client.readContract({
+      address: requirement.token, abi: erc20Abi, functionName: 'allowance', args: [account, requirement.spender],
+    });
+    if (current < requirement.amount) throw new Error('Required allowance is no longer available. Review and approve again.');
+  }
+
   await assertLiveWallet(account);
-  const result = await prepared.execute(walletClient, { onStatus: () => undefined });
-  if (!result.hash) throw new Error('SDK swap execution returned no transaction hash.');
+  const request = { account, to: plan.transaction.to, data: plan.transaction.data, value: plan.transaction.value ?? 0n };
+  await simulateWithRetry(client, request);
+  const hash = await walletClient.sendTransaction({ ...request, chain: ammoraChain });
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  if (receipt.status !== 'success') throw new Error('The pool swap transaction reverted. Transaction ' + hash);
+
+  const transfers = parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs: receipt.logs, strict: false })
+    .filter((log) => log.address.toLowerCase() === context.tokenOut.toLowerCase()
+      && log.args.to?.toLowerCase() === account.toLowerCase());
+  const received = transfers.reduce((sum, log) => sum + log.args.value, 0n);
+  if (received <= 0n) {
+    throw new Error('The swap receipt shows no output transfer to your wallet. Keep the transaction hash for review: ' + hash);
+  }
   return {
     status: 'confirmed',
-    hash: result.hash,
-    amountReceived: result.amountReceived?.toString() ?? null,
-    expectedAmountOut: prepared.quote.expectedAmountOut.toString(),
-    outputSymbol: (await client.readContract({ address: prepared.quote.tokenOut, abi: erc20Abi, functionName: 'symbol' })),
-    outputDecimals: await client.readContract({ address: prepared.quote.tokenOut, abi: erc20Abi, functionName: 'decimals' }),
+    hash,
+    amountReceived: received.toString(),
+    expectedAmountOut: plan.quote.amountOut.toString(),
+    outputSymbol: context.outputSymbol,
+    outputDecimals: context.outputDecimals,
   };
 }
 
@@ -844,14 +888,7 @@ export async function claimConcentratedPositionFees(poolAddress, tokenIdText, ac
     functionName: 'getPosition', args: [tokenId], blockNumber,
   });
   if (position.pool.toLowerCase() !== poolAddress.toLowerCase()) throw new Error('The NFT position does not belong to the supplied ARL pool.');
-  const sdk = new DammV2Client(
-    client, poolAddress, 'concentrated', launch.concentratedFactory,
-    launch.concentratedPositionManager,
-    {
-      deploymentSource: createAmmoraDeploymentSource([deployment]),
-      factoryProfiles: giwaSepoliaAutoRoutePoolProfiles,
-    },
-  );
+  const sdk = poolClient(client, poolAddress);
   const poolState = await sdk.getPoolState();
   const [simulation, baseSymbol, baseDecimals, quoteSymbol, quoteDecimals] = await Promise.all([
     client.simulateContract({
