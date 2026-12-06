@@ -4,11 +4,13 @@
 
 An independent, community-built launch workspace branded BLUEPRINT and built with the Ammora SDK for GIWA Sepolia (chain ID 91342). It is not an official Ammora product and is not a copy of GIWORA.
 
+Source code: https://github.com/Dracarysearth/BLUEPRINT · Live site: https://blueprint-ammora.vercel.app
+
 ## Requirements
 
 - Node.js 24
 - npm
-- A browser wallet: MetaMask or another EIP-1193 injected wallet, or any wallet that supports WalletConnect (see [Wallet connection](#wallet-connection))
+- A browser wallet: MetaMask, Rabby or another EIP-1193 injected wallet, or any wallet that supports WalletConnect (see [Wallet connection](#wallet-connection))
 
 ## Install and run
 
@@ -32,6 +34,9 @@ npm run preview
 - `sdk-exports.test.js` and `sdk-imports.test.js` check that the SDK exports used by the application exist in the pinned SDK build. The second test reads the real `import` statements under `src/`, so it stays accurate as the code changes.
 - `validation.test.js` covers metadata URI, token symbol and token ID validation.
 - `storage.test.js` covers browser-local drafts and the activity journal, including corrupt or unexpected stored data.
+- `og-image.test.js` checks the generated share image and iOS icon (valid PNG, correct size, deterministic output).
+
+`npm run build` first runs `scripts/generate-og-image.mjs`, which writes `public/og-image.png` (1200×630 share image used by `og:image` and `twitter:image`) and `public/apple-touch-icon.png` (iOS home-screen icon). The script uses only Node built-ins, the files are git-ignored, and a failure to generate them never fails the build. `npm run assets` regenerates them on their own.
 
 GitHub Actions (`.github/workflows/build.yml`) runs `npm ci`, `npm test` and `npm run build` on every push to `main` and every pull request against `main`.
 
@@ -45,7 +50,7 @@ The homepage is designed to make the implementation scope and its verification b
 2. Review the pinned SDK version, GIWA Sepolia chain ID, auto-route V4 profile and the supported workflow steps.
 3. Open **Token Studio** and enter a Config ID you have independently selected. The app does not guess a Config ID or silently substitute a different policy.
 4. Inspect the on-chain Config identity, immutable parameters, curve segments, graduation gates and verification snapshot. Review the full returned SDK object when needed.
-5. Open **Transaction Review** to inspect the exact SDK-built transaction. Run public-RPC simulation before any wallet request.
+5. Open **Transaction Review** to inspect the exact SDK-built transaction. Run public-RPC simulation before any wallet request. The wallet prompt opens only after every listed requirement is met; the page lists what is still missing.
 6. Read the independent economic-review attestation and transaction authorization separately. Only then can the connected wallet be asked to sign.
 7. After submission, use **Activity** to reconcile the canonical receipt and LaunchCreated event. A submitted hash alone is not represented as a completed launch.
 
@@ -53,7 +58,7 @@ Use a dedicated test wallet on GIWA Sepolia and review the network, Config and t
 
 ## Architecture at a glance
 
-- `src/lib/ammora.js`: SDK deployment selection, confirmed-block reads, V4 Config checks, runtime/Explorer verification, calldata construction, simulation, wallet submission and receipt reconciliation for the token launch.
+- `src/lib/ammora.js`: SDK deployment selection, rate-limit-aware public RPC client, confirmed-block reads, V4 Config checks, runtime/Explorer verification, calldata construction, simulation, wallet submission and receipt reconciliation for the token launch.
 - `src/lib/launchpad.js`: Config Builder, launch discovery, curve inspection, ALC trading, final fill, migration, ARL swaps and fee claims.
 - `src/lib/wallet.js`: injected EIP-1193 and WalletConnect connection, chain switching and account snapshot.
 - `src/lib/validation.js`: pure input validators (metadata URI, token symbol, token ID) shared by the application and the tests.
@@ -61,10 +66,12 @@ Use a dedicated test wallet on GIWA Sepolia and review the network, Config and t
 - `src/lib/runtime-pins.giwa.json`: reviewed GIWA auto-route runtime hash manifest; it is checked against the SDK deployment profile before launch preparation.
 - `src/pages/`: Dashboard, Token Studio, Launchpad (Curve Terminal, Config Policy and Config Builder views), Transaction Review, Draft Library and Activity Log.
 - `src/components/ErrorBoundary.jsx`: shows a recovery screen instead of a blank page if a view fails to render.
+- `src/polish.css` and `src/responsive-fixes.css`: layout corrections, balanced columns and motion (disabled for reduced-motion users).
+- `scripts/generate-og-image.mjs`: build-time generator for the share image and iOS icon.
 
 ## Wallet connection
 
-- **Injected wallets** (browser extensions and in-app wallet browsers) are used automatically when `window.ethereum` is present.
+- **Injected wallets** (browser extensions such as MetaMask or Rabby, and in-app wallet browsers) are used automatically when `window.ethereum` is present.
 - **WalletConnect** (Reown) is used when no injected wallet exists, for example on iOS Safari and Android browsers. It requires a project ID from Reown Cloud configured as `VITE_WALLETCONNECT_PROJECT_ID`. Without it, those browsers cannot connect.
 - The application requests only the `eth_sendTransaction` method from a WalletConnect session. It never requests blind-signing methods such as `eth_sign`.
 - Every transaction is signed through the provider the user connected, whether injected or WalletConnect.
@@ -77,10 +84,11 @@ The following workflows are implemented in the application and exposed through t
 - **Config Builder:** Preview and create a new immutable V4 Config from an enabled, reviewed concentrated/WETH template. The SDK derives the curve, destination liquidity, migration reserves, vesting allocation and total supply, then the app verifies the creation receipt against Registry storage.
 - **Config inspection and token launch:** Inspect an existing on-chain Config at a confirmed block, apply the supported GIWA V4 policy gates, prepare the SDK-built token and pre-graduation curve transaction, simulate it, and reconcile the LaunchCreated event with the reviewed Config identity.
 - **Launch discovery and curve inspection:** Scan the most recent 100,000 blocks for LaunchCreated events and inspect a curve's factory provenance, fee-policy binding, reserves, status and graduation progress at a confirmed block.
-- **Pre-graduation ALC trading:** Request confirmed-block buy/sell quotes for Active curves. Ordinary orders must fill completely; execution rebuilds the quote against fresh state, applies 1% slippage protection, requests only the required ERC-20 allowance, simulates the call and verifies the swap receipt.
+- **Pre-graduation ALC trading:** Request confirmed-block buy/sell quotes for Active curves. Ordinary orders must fill completely; execution plans the order with the SDK (`planSwapExactInput`) against fresh state, applies 1% slippage protection, uses the chain clock for the deadline, requests only the SDK-required ERC-20 allowance, simulates the call (with retries for a lagging RPC node) and verifies the swap receipt.
+- **WETH wrapping for buys:** Curve and pool buys are paid in WETH. If the wallet holds less WETH than the order needs, the missing amount is wrapped from ETH in a separate, disclosed wallet transaction, keeping a small ETH reserve for gas. Sells and quotes never wrap.
 - **Graduation-boundary final fill:** Prepare a separate final-fill transaction only when the SDK classifies a buy as reaching the graduation boundary. The input is a maximum; the app parses consumed input, unused input/refund and output, then checks the resulting curve status.
 - **Concentrated migration:** Submit migration as a separate wallet transaction only after the curve reports ReadyToMigrate. The migration receipt event is checked against the curve's confirmed status and canonical pool.
-- **Post-migration ARL swaps:** Request and execute concentrated-pool swaps through AmmoraSwapClient in direct-wallet mode, with 1% slippage and the SDK-managed approval/execution plan.
+- **Post-migration ARL swaps:** Quote and execute concentrated-pool swaps through the SDK pool client (`DammV2Client.planSwapExactInput`) with 1% slippage. A quote only describes the call, so it works before WETH is wrapped; execution re-plans after any wrap or approval, simulates, and reconciles the output from the receipt's token transfers.
 - **Creator/Partner FeeVault claims:** Read claimable fees for a specified fee token and beneficiary, submit a wallet claim, and reconcile the received token transfers and remaining FeeVault balance.
 - **ARL LP position fee claims:** Claim fees for a supplied concentrated-position manager NFT token ID and pool. The app checks NFT ownership and pool binding, simulates the claim and verifies token transfers to the NFT owner.
 
@@ -105,7 +113,7 @@ RPC selection:
 1. `VITE_AMMORA_RPC_URL`, if configured.
 2. The RPC URL published by the selected SDK deployment.
 
-Public RPC reads are serialized (600 ms by default) to reduce request-rate pressure. Set `VITE_AMMORA_RPC_INTERVAL_MS` to an integer from 0 to 60000 to override the delay. Optional `.env.local` (see `.env.example`):
+Public RPC reads are serialized (600 ms by default) to reduce request-rate pressure, and a response that reports a rate limit is retried with backoff (1, 2, 4 and 8 seconds). Set `VITE_AMMORA_RPC_INTERVAL_MS` to an integer from 0 to 60000 to override the delay. Optional `.env.local` (see `.env.example`):
 
 ~~~bash
 VITE_AMMORA_RPC_URL=
@@ -113,7 +121,7 @@ VITE_AMMORA_RPC_INTERVAL_MS=600
 VITE_WALLETCONNECT_PROJECT_ID=
 ~~~
 
-Do not commit `.env.local`. The application does not hardcode an RPC URL or Ammora protocol contract addresses: they come from the selected SDK deployment. The only fixed address is the canonical GIWA WETH token (`0x4200…000006`), which the supported-quote-asset check compares against.
+Do not commit `.env.local`. The application does not hardcode an RPC URL or Ammora protocol contract addresses: they come from the selected SDK deployment. The only fixed address is the canonical GIWA WETH token (`0x4200…000006`), which the supported-quote-asset check and the WETH wrapping step compare against.
 
 ## Deployment verification
 
@@ -176,4 +184,4 @@ The GitHub repository is linked to Vercel. Merges to `main` create production de
 
 ## License
 
-No license has been added. Do not assume this repository grants rights to reuse third-party assets or source code.
+No license has been added yet, so all rights are reserved by the author. Do not assume this repository grants rights to reuse its source code or any third-party material it contains.
