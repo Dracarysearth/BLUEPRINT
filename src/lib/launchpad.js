@@ -16,7 +16,6 @@ import {
   getAmmoraV4ConfigAtBlock,
   parseAmmoraV4ConfigCreatedReceipt,
   ammoraLaunchFactoryV4Abi,
-  ammoraLaunchPoolV4Abi,
   classifyAmmoraV4ExactInputFill,
   giwaSepoliaAutoRoute,
   giwaSepoliaAutoRouteDeployment,
@@ -56,6 +55,33 @@ function curveClient(client, curve) {
 
 const BLOCKED_CONFIG_HASH = '0x6048908774397e0691bb0e19f72dabb790eb0d892d6081d3622b39e7f738e667';
 const SUPPORTED_QUOTE_TOKEN = '0x4200000000000000000000000000000000000006';
+const SLIPPAGE_BPS = 100;
+// ETH kept back for the gas of the transactions that follow a wrap.
+const GAS_RESERVE_WEI = 300_000_000_000_000n;
+const wethDepositAbi = [{ type: 'function', name: 'deposit', stateMutability: 'payable', inputs: [], outputs: [] }];
+
+const sleep = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+/**
+ * The public RPC is load-balanced: a node that is a block behind can fail a simulation that depends on
+ * a transaction confirmed a moment earlier (an approval or a wrap). Retry before reporting a failure.
+ */
+async function simulateWithRetry(client, request) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await client.call(request);
+    } catch (error) {
+      if (attempt >= 3) throw error;
+      await sleep(1500);
+    }
+  }
+}
+
+// Deadlines use the chain's clock, so a wrong clock on the user's device cannot expire an order.
+async function chainDeadline(client) {
+  const block = await client.getBlock();
+  return block.timestamp + 600n;
+}
 
 function deriveConfigFromTemplate(template, saleSupply, migrationQuoteThreshold) {
   if (saleSupply <= 0n || migrationQuoteThreshold <= 0n) {
@@ -355,33 +381,84 @@ async function assertLiveWallet(account) {
   }
 }
 
-function buildExplicitCurvePlan(client, curveAddress, state, blockNumber, amountIn, side, recipient) {
+/**
+ * Curve orders are planned by the SDK (`planSwapExactInput`) from a confirmed-block quote, so the
+ * calldata, minimum output and approval requirements all come from the SDK rather than hand-built ABI calls.
+ */
+async function buildCurvePlan(client, curveAddress, blockNumber, amountIn, side, recipient) {
   const isSell = side === 'sell';
-  const baseForQuote = isSell;
-  const tokenIn = isSell ? state.baseToken : state.quoteToken;
   const sdk = curveClient(client, curveAddress);
-  return (async () => {
-    const quote = await sdk.quoteExactInputAtBlock(amountIn, baseForQuote, blockNumber);
-    const fill = classifyAmmoraV4ExactInputFill(quote, baseForQuote);
-    if (fill.kind !== 'full') {
-      throw new Error('Ordinary trades must fill completely. SDK classified this order as ' + fill.kind + '; reduce the amount and quote again.');
-    }
-    const minimumAmountOut = quote.amountOut * 9900n / 10000n;
-    if (minimumAmountOut <= 0n) throw new Error('Minimum output rounds to zero; increase the order size or do not trade.');
-    return {
-      quote: { ...quote, minimumAmountOut },
-      transaction: {
-        to: curveAddress,
-        data: encodeFunctionData({
-          abi: ammoraLaunchPoolV4Abi,
-          functionName: 'swapExactInput',
-          args: [amountIn, minimumAmountOut, baseForQuote, false, recipient, BigInt(Math.floor(Date.now() / 1000) + 600)],
-        }),
-      },
-      approvalRequirement: { token: tokenIn, spender: curveAddress, amount: amountIn },
-      baseForQuote,
+  const quote = await sdk.quoteExactInputAtBlock(amountIn, isSell, blockNumber);
+  const fill = classifyAmmoraV4ExactInputFill(quote, isSell);
+  if (fill.kind !== 'full') {
+    throw new Error('Ordinary trades must fill completely. SDK classified this order as ' + fill.kind + '; reduce the amount and quote again.');
+  }
+  const plan = await sdk.planSwapExactInput({
+    includedAmountIn: amountIn,
+    baseForQuote: isSell,
+    allowPartialFill: fill.allowPartialFill,
+    slippageBps: SLIPPAGE_BPS,
+    recipient,
+    deadline: await chainDeadline(client),
+  });
+  if (plan.quote.minimumAmountOut <= 0n) throw new Error('Minimum output rounds to zero; increase the order size or do not trade.');
+  return {
+    quote: plan.quote,
+    transaction: plan.transaction,
+    approvalRequirements: plan.approvalRequirements ?? [],
+    baseForQuote: isSell,
+  };
+}
+
+/** Approves exactly what the SDK plan requires, one confirmed approval at a time. */
+async function ensureAllowances(client, walletClient, account, requirements) {
+  for (const requirement of requirements) {
+    const current = await client.readContract({
+      address: requirement.token, abi: erc20Abi, functionName: 'allowance', args: [account, requirement.spender],
+    });
+    if (current >= requirement.amount) continue;
+    const approve = async (amount) => {
+      await assertLiveWallet(account);
+      const approvalHash = await walletClient.writeContract({
+        address: requirement.token,
+        abi: erc20Abi,
+        functionName: 'approve',
+        args: [requirement.spender, amount],
+        account,
+        chain: ammoraChain,
+      });
+      const approvalReceipt = await client.waitForTransactionReceipt({ hash: approvalHash });
+      if (approvalReceipt.status !== 'success') throw new Error('Token approval reverted. The swap was not submitted.');
     };
-  })();
+    if (requirement.resetToZero && current > 0n) await approve(0n);
+    await approve(requirement.amount);
+  }
+}
+
+/**
+ * Curve buys spend WETH. Testnet faucets hand out plain ETH, so when the wallet holds less WETH than the
+ * order needs, the missing amount is wrapped first through a separate, clearly labelled wallet transaction.
+ */
+async function ensureWethBalance(client, walletClient, account, token, amountIn) {
+  if (String(token).toLowerCase() !== SUPPORTED_QUOTE_TOKEN) return null;
+  const balance = await client.readContract({ address: token, abi: erc20Abi, functionName: 'balanceOf', args: [account] });
+  if (balance >= amountIn) return null;
+  const shortfall = amountIn - balance;
+  const ethBalance = await client.getBalance({ address: account });
+  if (shortfall + GAS_RESERVE_WEI > ethBalance) {
+    throw new Error('Not enough WETH or ETH. This order needs ' + formatUnits(shortfall, 18) + ' more WETH, which is wrapped from ETH together with a small gas reserve. Available ETH: ' + formatUnits(ethBalance, 18) + '.');
+  }
+  await assertLiveWallet(account);
+  const hash = await walletClient.sendTransaction({
+    account,
+    to: token,
+    data: encodeFunctionData({ abi: wethDepositAbi, functionName: 'deposit' }),
+    value: shortfall,
+    chain: ammoraChain,
+  });
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  if (receipt.status !== 'success') throw new Error('Wrapping ETH into WETH reverted. The swap was not submitted.');
+  return { amount: shortfall, hash };
 }
 
 async function getReviewedCurveSnapshot(client, curveAddress) {
@@ -420,50 +497,28 @@ export async function executeCurveSwap(snapshot, side, amountText, account) {
 
   let reviewed = await getReviewedCurveSnapshot(client, snapshot.curveAddress);
   if (Number(reviewed.state.status) !== 1) throw new Error('The curve is no longer Active. Refresh its state before trading.');
-  let plan = await buildExplicitCurvePlan(client, snapshot.curveAddress, reviewed.state, reviewed.blockNumber, amountIn, side, account);
+  let plan = await buildCurvePlan(client, snapshot.curveAddress, reviewed.blockNumber, amountIn, side, account);
 
   const walletClient = createConnectedWalletClient();
-  const allowance = await client.readContract({
-    address: plan.approvalRequirement.token,
-    abi: erc20Abi,
-    functionName: 'allowance',
-    args: [account, plan.approvalRequirement.spender],
-    blockNumber: reviewed.blockNumber,
-  });
-  if (allowance < plan.approvalRequirement.amount) {
-    await assertLiveWallet(account);
-    const approvalHash = await walletClient.writeContract({
-      address: plan.approvalRequirement.token,
-      abi: erc20Abi,
-      functionName: 'approve',
-      args: [plan.approvalRequirement.spender, plan.approvalRequirement.amount],
-      account,
-      chain: ammoraChain,
-    });
-    const approvalReceipt = await client.waitForTransactionReceipt({ hash: approvalHash });
-    if (approvalReceipt.status !== 'success') throw new Error('Exact token approval reverted. The swap was not submitted.');
-  }
+  const inputToken = side === 'sell' ? reviewed.state.baseToken : reviewed.state.quoteToken;
+  const wrapped = side === 'buy' ? await ensureWethBalance(client, walletClient, account, inputToken, amountIn) : null;
+  await ensureAllowances(client, walletClient, account, plan.approvalRequirements);
 
-  // Re-read a new confirmed snapshot after any approval transaction; never sign stale calldata.
+  // Re-read a new confirmed snapshot after any wrap or approval; never sign stale calldata.
   reviewed = await getReviewedCurveSnapshot(client, snapshot.curveAddress);
   if (Number(reviewed.state.status) !== 1) throw new Error('Curve state changed during approval. No swap was submitted.');
-  plan = await buildExplicitCurvePlan(client, snapshot.curveAddress, reviewed.state, reviewed.blockNumber, amountIn, side, account);
-  const currentAllowance = await client.readContract({
-    address: plan.approvalRequirement.token,
-    abi: erc20Abi,
-    functionName: 'allowance',
-    args: [account, plan.approvalRequirement.spender],
-  });
-  if (currentAllowance < amountIn) throw new Error('Required allowance is no longer available. Review and approve again.');
+  plan = await buildCurvePlan(client, snapshot.curveAddress, reviewed.blockNumber, amountIn, side, account);
+  for (const requirement of plan.approvalRequirements) {
+    const current = await client.readContract({
+      address: requirement.token, abi: erc20Abi, functionName: 'allowance', args: [account, requirement.spender],
+    });
+    if (current < requirement.amount) throw new Error('Required allowance is no longer available. Review and approve again.');
+  }
 
   await assertLiveWallet(account);
-  await client.call({ account, to: plan.transaction.to, data: plan.transaction.data });
-  const hash = await walletClient.sendTransaction({
-    account,
-    to: plan.transaction.to,
-    data: plan.transaction.data,
-    chain: ammoraChain,
-  });
+  const request = { account, to: plan.transaction.to, data: plan.transaction.data, value: plan.transaction.value ?? 0n };
+  await simulateWithRetry(client, request);
+  const hash = await walletClient.sendTransaction({ ...request, chain: ammoraChain });
   const receipt = await client.waitForTransactionReceipt({ hash });
   if (receipt.status !== 'success') return { status: 'reverted', hash, blockNumber: String(receipt.blockNumber) };
 
@@ -482,6 +537,7 @@ export async function executeCurveSwap(snapshot, side, amountText, account) {
     amountOut: parsed.amountOut.toString(),
     amountLeft: parsed.amountLeft.toString(),
     fee: parsed.fee.toString(),
+    wrapped: wrapped ? wrapped.amount.toString() : null,
     outputSymbol: side === 'sell' ? snapshot.quoteSymbol : snapshot.baseSymbol,
     outputDecimals: side === 'sell' ? snapshot.quoteDecimals : snapshot.baseDecimals,
   };
@@ -504,59 +560,35 @@ export async function executeFinalCurveFill(snapshot, amountText, account) {
     if (fill.kind !== 'graduation-boundary' || quote.amountOut <= 0n) {
       throw new Error('This order does not reach the Graduation boundary. No final-fill transaction was prepared.');
     }
-    const minimumAmountOut = quote.amountOut * 9900n / 10000n;
-    if (minimumAmountOut <= 0n) throw new Error('Minimum output rounds to zero.');
-    return {
-      reviewed,
-      quote: { ...quote, minimumAmountOut },
-      transaction: {
-        to: snapshot.curveAddress,
-        data: encodeFunctionData({
-          abi: ammoraLaunchPoolV4Abi,
-          functionName: 'swapExactInput',
-          args: [amountIn, minimumAmountOut, false, true, account, BigInt(Math.floor(Date.now() / 1000) + 600)],
-        }),
-      },
-    };
+    const plan = await reviewed.sdk.planSwapExactInput({
+      includedAmountIn: amountIn,
+      baseForQuote: false,
+      allowPartialFill: fill.allowPartialFill,
+      slippageBps: SLIPPAGE_BPS,
+      recipient: account,
+      deadline: await chainDeadline(client),
+    });
+    if (plan.quote.minimumAmountOut <= 0n) throw new Error('Minimum output rounds to zero.');
+    return { reviewed, plan };
   };
 
-  let plan = await makePlan();
-  const allowance = await client.readContract({
-    address: plan.reviewed.state.quoteToken,
-    abi: erc20Abi,
-    functionName: 'allowance',
-    args: [account, snapshot.curveAddress],
-    blockNumber: plan.reviewed.blockNumber,
-  });
+  let { reviewed, plan } = await makePlan();
   const walletClient = createConnectedWalletClient(account);
-  if (allowance < amountIn) {
-    await assertLiveWallet(account);
-    const approvalHash = await walletClient.writeContract({
-      address: plan.reviewed.state.quoteToken,
-      abi: erc20Abi,
-      functionName: 'approve',
-      args: [snapshot.curveAddress, amountIn],
-      account,
-      chain: ammoraChain,
-    });
-    const approvalReceipt = await client.waitForTransactionReceipt({ hash: approvalHash });
-    if (approvalReceipt.status !== 'success') throw new Error('Final-fill token approval reverted. No final fill was submitted.');
-  }
+  await ensureWethBalance(client, walletClient, account, reviewed.state.quoteToken, amountIn);
+  await ensureAllowances(client, walletClient, account, plan.approvalRequirements);
 
   // Approval is a separate transaction. Re-select the confirmed state and re-quote the boundary.
-  plan = await makePlan();
-  const freshAllowance = await client.readContract({
-    address: plan.reviewed.state.quoteToken,
-    abi: erc20Abi,
-    functionName: 'allowance',
-    args: [account, snapshot.curveAddress],
-  });
-  if (freshAllowance < amountIn) throw new Error('Final-fill allowance is insufficient after approval.');
+  ({ reviewed, plan } = await makePlan());
+  for (const requirement of plan.approvalRequirements) {
+    const current = await client.readContract({
+      address: requirement.token, abi: erc20Abi, functionName: 'allowance', args: [account, requirement.spender],
+    });
+    if (current < requirement.amount) throw new Error('Final-fill allowance is insufficient after approval.');
+  }
   await assertLiveWallet(account);
-  await client.call({ account, to: plan.transaction.to, data: plan.transaction.data });
-  const hash = await walletClient.sendTransaction({
-    account, to: plan.transaction.to, data: plan.transaction.data, chain: ammoraChain,
-  });
+  const request = { account, to: plan.transaction.to, data: plan.transaction.data, value: plan.transaction.value ?? 0n };
+  await simulateWithRetry(client, request);
+  const hash = await walletClient.sendTransaction({ ...request, chain: ammoraChain });
   const receipt = await client.waitForTransactionReceipt({ hash });
   if (receipt.status !== 'success') return { status: 'reverted', hash, blockNumber: String(receipt.blockNumber) };
   const parsed = parseAmmoraV4SwapReceipt(receipt, snapshot.curveAddress, {
@@ -709,6 +741,8 @@ export async function executeGraduatedPoolSwap(snapshot, side, amountText, accou
   const amountIn = parseUnits(String(amountText).trim(), inputDecimals);
   if (amountIn <= 0n) throw new Error('Trade amount must be positive.');
   const client = getPublicClient();
+  const walletClient = createConnectedWalletClient(account);
+  if (!isSell) await ensureWethBalance(client, walletClient, account, tokenIn, amountIn);
   const swaps = await AmmoraSwapClient.create(client, {
     deploymentCatalog: { [CHAIN_ID]: deployment },
   });
@@ -724,7 +758,6 @@ export async function executeGraduatedPoolSwap(snapshot, side, amountText, accou
     executionMode: 'direct-wallet',
   });
   await assertLiveWallet(account);
-  const walletClient = createConnectedWalletClient(account);
   const result = await prepared.execute(walletClient, { onStatus: () => undefined });
   if (!result.hash) throw new Error('SDK swap execution returned no transaction hash.');
   return {
@@ -870,5 +903,6 @@ export async function claimConcentratedPositionFees(poolAddress, tokenIdText, ac
 export function formatCurveAmount(raw, decimals, maximumFractionDigits = 6) {
   const formatted = formatUnits(BigInt(raw), decimals);
   const [whole, fraction = ''] = formatted.split('.');
-  return fraction ? whole + '.' + fraction.slice(0, maximumFractionDigits).replace(/0+$/, '') : whole;
+  const trimmed = fraction.slice(0, maximumFractionDigits).replace(/0+$/, '');
+  return trimmed ? whole + '.' + trimmed : whole;
 }

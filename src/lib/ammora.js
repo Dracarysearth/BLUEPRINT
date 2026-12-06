@@ -76,6 +76,12 @@ export const ammoraChain = defineChain({
   rpcUrls: { default: { http: [rpcUrl] } },
 });
 
+// The public GIWA RPC answers request bursts with "over rate limit". Reads are retried with
+// exponential backoff (1 s, 2 s, 4 s, 8 s). Nothing sent through this transport is a wallet write:
+// transactions are signed and broadcast by the user's wallet, never by this client.
+const RATE_LIMIT_PATTERN = /rate limit|\b429\b|too many requests/i;
+const RATE_LIMIT_RETRIES = 4;
+
 function pacedHttp(url, intervalMs = rpcIntervalMs) {
   if (!Number.isSafeInteger(intervalMs) || intervalMs < 0 || intervalMs > 60000) {
     throw new Error('VITE_AMMORA_RPC_INTERVAL_MS must be an integer from 0 to 60000.');
@@ -87,11 +93,20 @@ function pacedHttp(url, intervalMs = rpcIntervalMs) {
     return custom({
       request: (args) => {
         const result = tail.then(async () => {
-          await new Promise((resolve) => window.setTimeout(resolve, Math.max(0, nextStart - Date.now())));
-          try {
-            return await base.request(args);
-          } finally {
-            nextStart = Date.now() + intervalMs;
+          for (let attempt = 0; ; attempt += 1) {
+            await new Promise((resolve) => window.setTimeout(resolve, Math.max(0, nextStart - Date.now())));
+            try {
+              const value = await base.request(args);
+              nextStart = Date.now() + intervalMs;
+              return value;
+            } catch (error) {
+              const text = [error?.shortMessage, error?.details, error?.message].filter(Boolean).join(' ');
+              if (attempt >= RATE_LIMIT_RETRIES || !RATE_LIMIT_PATTERN.test(text)) {
+                nextStart = Date.now() + intervalMs;
+                throw error;
+              }
+              nextStart = Date.now() + 1000 * 2 ** attempt;
+            }
           }
         });
         tail = result.catch(() => undefined);

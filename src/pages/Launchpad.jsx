@@ -117,7 +117,8 @@ export default function Launchpad({ configReview, onNavigate, walletAddress, wal
           formatCurveAmount(result.amountOut, result.outputDecimals) + ' ' + result.outputSymbol +
           '. Input consumed: ' + formatCurveAmount(result.amountIn, side === 'sell' ? snapshot.baseDecimals : snapshot.quoteDecimals) +
           '. Unspent input: ' + formatCurveAmount(result.amountLeft, side === 'sell' ? snapshot.baseDecimals : snapshot.quoteDecimals) +
-          '. Fee: ' + formatCurveAmount(result.fee, side === 'sell' ? snapshot.baseDecimals : snapshot.quoteDecimals) + '.');
+          '. Fee: ' + formatCurveAmount(result.fee, side === 'sell' ? snapshot.baseDecimals : snapshot.quoteDecimals) + '.' +
+          (result.wrapped ? ' ' + formatCurveAmount(result.wrapped, snapshot.quoteDecimals) + ' ETH was wrapped into WETH first.' : ''));
       }
     } catch (cause) {
       setError(cause?.shortMessage || cause?.message || 'Swap failed before confirmation.');
@@ -406,7 +407,7 @@ export default function Launchpad({ configReview, onNavigate, walletAddress, wal
 
           {snapshot && currentStatus === 1 && (
             <Panel eyebrow="PRE-GRADUATION ALC" title="Buy & Sell">
-              <p className="panel-description">Quotes are read at the inspected block. Before signing, the SDK rebuilds the order against fresh state, rejects partial fills, applies 1% slippage protection and requests only the required ERC-20 allowance.</p>
+              <p className="panel-description">Quotes are read at the inspected block. Before signing, the SDK rebuilds the order against fresh state, rejects partial fills, applies 1% slippage protection and requests only the required ERC-20 allowance. Curve buys are paid in WETH: if your wallet holds less WETH than the amount, your wallet is first asked to wrap the missing amount from ETH in a separate transaction.</p>
               <div className="swap-toggle">
                 <button className={side === 'buy' ? 'active' : ''} onClick={() => { setSide('buy'); setQuote(null); }}>Buy {snapshot.baseSymbol}</button>
                 <button className={side === 'sell' ? 'active' : ''} onClick={() => { setSide('sell'); setQuote(null); }}>Sell {snapshot.baseSymbol}</button>
@@ -431,6 +432,7 @@ export default function Launchpad({ configReview, onNavigate, walletAddress, wal
                   <Button block onClick={submitFinalFill} disabled={busy || !canTrade || side !== 'buy'}>Execute Final Fill & Verify Refund</Button>
                 </div>
               )}
+              {busy && <div className="inline-success" role="status">Working… Your wallet may open one or more prompts (wrap, approval, swap). This can take up to 30 seconds. Keep this tab open.</div>}
               {!walletAddress && <Button block variant="secondary" onClick={onConnect}>Connect Wallet to Trade</Button>}
               {walletAddress && walletChainId !== 91342 && <div className="inline-warning">Switch your wallet to GIWA Sepolia (91342) before trading.</div>}
             </Panel>
@@ -448,7 +450,7 @@ export default function Launchpad({ configReview, onNavigate, walletAddress, wal
             <>
               <Panel eyebrow="POST-GRADUATION ARL" title="Canonical Pool Trading">
                 <Status tone="success">Migration State Confirmed</Status>
-                <p className="panel-description">The canonical pool is read from the confirmed V4 curve state. The SDK prepares direct-wallet concentrated-pool swaps with fresh quotes, exact approvals, simulation and receipt-block output reconciliation.</p>
+                <p className="panel-description">The canonical pool is read from the confirmed V4 curve state. The SDK prepares direct-wallet concentrated-pool swaps with fresh quotes, exact approvals, simulation and receipt-block output reconciliation. A buy that needs more WETH than your wallet holds first asks your wallet to wrap the missing amount from ETH.</p>
                 <div className="readout-line"><span>Canonical Pool</span><strong className="mono">{shortAddress(snapshot.state.canonicalPool)}</strong></div>
                 <div className="swap-toggle">
                   <button className={poolSide === 'buy' ? 'active' : ''} onClick={() => { setPoolSide('buy'); setPoolQuote(null); }}>Buy {snapshot.baseSymbol}</button>
