@@ -1,5 +1,6 @@
 import {
   AMMORA_FEE_POLICY_VERSION,
+  AmmoraSwapClient,
   DammV2Client,
   ammConcentratedPositionManagerV3Abi,
   buildClaimFeeVaultFor,
@@ -15,6 +16,7 @@ import {
   getAmmoraV4ConfigAtBlock,
   parseAmmoraV4ConfigCreatedReceipt,
   ammoraLaunchFactoryV4Abi,
+  ammoraLaunchPoolV4Abi,
   classifyAmmoraV4ExactInputFill,
   giwaSepoliaAutoRoute,
   giwaSepoliaAutoRouteDeployment,
@@ -51,7 +53,7 @@ function curveClient(client, curve) {
   return new AmmoraV4LaunchCurveClient(client, assertAddress(curve, 'Curve address'), core);
 }
 
-// Concentrated ARL pool client. The same construction is used for LP fee claims and pool swaps.
+// Concentrated ARL pool client. Used for LP fee claims and as a balance-independent quote fallback.
 function poolClient(client, poolAddress) {
   return new DammV2Client(
     client, poolAddress, 'concentrated', launch.concentratedFactory,
@@ -88,10 +90,11 @@ async function simulateWithRetry(client, request) {
   }
 }
 
-// Deadlines use the chain's clock, so a wrong clock on the user's device cannot expire an order.
+// Deadlines use the chain's clock (20 minutes, as in the official examples), so a wrong clock on the
+// user's device cannot expire an order.
 async function chainDeadline(client) {
   const block = await client.getBlock();
-  return block.timestamp + 600n;
+  return block.timestamp + 1200n;
 }
 
 function deriveConfigFromTemplate(template, saleSupply, migrationQuoteThreshold) {
@@ -393,35 +396,42 @@ async function assertLiveWallet(account) {
 }
 
 /**
- * Curve orders are planned by the SDK (`planSwapExactInput`) from a confirmed-block quote, so the
- * calldata, minimum output and approval requirements all come from the SDK rather than hand-built ABI calls.
+ * Explicit-block curve planning, following the official `planCurveAtBlock` example (ammora-examples,
+ * src/quickstart/safe-swap.ts): the quote is taken at the reviewed confirmed block, the minimum output is
+ * derived from the quote, and `swapExactInput` is encoded with the SDK's own ABI. Ordinary orders must fill
+ * completely; a final fill must reach the graduation boundary (the boundary flag is then set).
  */
-async function buildCurvePlan(client, curveAddress, blockNumber, amountIn, side, recipient) {
+async function buildCurvePlan(client, curveAddress, state, blockNumber, amountIn, side, recipient, { graduationBoundary = false } = {}) {
   const isSell = side === 'sell';
   const sdk = curveClient(client, curveAddress);
   const quote = await sdk.quoteExactInputAtBlock(amountIn, isSell, blockNumber);
   const fill = classifyAmmoraV4ExactInputFill(quote, isSell);
-  if (fill.kind !== 'full') {
-    throw new Error('Ordinary trades must fill completely. SDK classified this order as ' + fill.kind + '; reduce the amount and quote again.');
+  if (graduationBoundary ? fill.kind !== 'graduation-boundary' : fill.kind !== 'full') {
+    throw new Error(graduationBoundary
+      ? 'This order does not reach the Graduation boundary. No final-fill transaction was prepared.'
+      : 'Ordinary trades must fill completely. SDK classified this order as ' + fill.kind + '; reduce the amount and quote again.');
   }
-  const plan = await sdk.planSwapExactInput({
-    includedAmountIn: amountIn,
-    baseForQuote: isSell,
-    allowPartialFill: fill.allowPartialFill,
-    slippageBps: SLIPPAGE_BPS,
-    recipient,
-    deadline: await chainDeadline(client),
-  });
-  if (plan.quote.minimumAmountOut <= 0n) throw new Error('Minimum output rounds to zero; increase the order size or do not trade.');
+  if (quote.amountOut <= 0n) throw new Error('The quote returned no output. Reduce the amount and quote again.');
+  const minimumAmountOut = quote.amountOut * BigInt(10_000 - SLIPPAGE_BPS) / 10_000n;
+  if (minimumAmountOut <= 0n) throw new Error('Minimum output rounds to zero; increase the order size or do not trade.');
+  const tokenIn = isSell ? state.baseToken : state.quoteToken;
+  const deadline = await chainDeadline(client);
   return {
-    quote: plan.quote,
-    transaction: plan.transaction,
-    approvalRequirements: plan.approvalRequirements ?? [],
+    quote: { ...quote, minimumAmountOut },
+    transaction: {
+      to: curveAddress,
+      data: encodeFunctionData({
+        abi: ammoraLaunchPoolV4Abi,
+        functionName: 'swapExactInput',
+        args: [amountIn, minimumAmountOut, isSell, graduationBoundary, recipient, deadline],
+      }),
+    },
+    approvalRequirements: [{ token: tokenIn, spender: curveAddress, amount: amountIn }],
     baseForQuote: isSell,
   };
 }
 
-/** Approves exactly what the SDK plan requires, one confirmed approval at a time. */
+/** Approves exactly what the plan requires, one confirmed approval at a time. */
 async function ensureAllowances(client, walletClient, account, requirements) {
   for (const requirement of requirements) {
     const current = await client.readContract({
@@ -448,7 +458,8 @@ async function ensureAllowances(client, walletClient, account, requirements) {
 
 /**
  * Curve buys spend WETH. Testnet faucets hand out plain ETH, so when the wallet holds less WETH than the
- * order needs, the missing amount is wrapped first through a separate, clearly labelled wallet transaction.
+ * order needs, the missing amount is wrapped first through a separate, clearly labelled wallet transaction
+ * (WETH `deposit()`, only the needed amount, as in the official launchpad guide).
  */
 async function ensureWethBalance(client, walletClient, account, token, amountIn) {
   if (String(token).toLowerCase() !== SUPPORTED_QUOTE_TOKEN) return null;
@@ -508,7 +519,7 @@ export async function executeCurveSwap(snapshot, side, amountText, account) {
 
   let reviewed = await getReviewedCurveSnapshot(client, snapshot.curveAddress);
   if (Number(reviewed.state.status) !== 1) throw new Error('The curve is no longer Active. Refresh its state before trading.');
-  let plan = await buildCurvePlan(client, snapshot.curveAddress, reviewed.blockNumber, amountIn, side, account);
+  let plan = await buildCurvePlan(client, snapshot.curveAddress, reviewed.state, reviewed.blockNumber, amountIn, side, account);
 
   const walletClient = createConnectedWalletClient();
   const inputToken = side === 'sell' ? reviewed.state.baseToken : reviewed.state.quoteToken;
@@ -518,7 +529,7 @@ export async function executeCurveSwap(snapshot, side, amountText, account) {
   // Re-read a new confirmed snapshot after any wrap or approval; never sign stale calldata.
   reviewed = await getReviewedCurveSnapshot(client, snapshot.curveAddress);
   if (Number(reviewed.state.status) !== 1) throw new Error('Curve state changed during approval. No swap was submitted.');
-  plan = await buildCurvePlan(client, snapshot.curveAddress, reviewed.blockNumber, amountIn, side, account);
+  plan = await buildCurvePlan(client, snapshot.curveAddress, reviewed.state, reviewed.blockNumber, amountIn, side, account);
   for (const requirement of plan.approvalRequirements) {
     const current = await client.readContract({
       address: requirement.token, abi: erc20Abi, functionName: 'allowance', args: [account, requirement.spender],
@@ -527,7 +538,7 @@ export async function executeCurveSwap(snapshot, side, amountText, account) {
   }
 
   await assertLiveWallet(account);
-  const request = { account, to: plan.transaction.to, data: plan.transaction.data, value: plan.transaction.value ?? 0n };
+  const request = { account, to: plan.transaction.to, data: plan.transaction.data, value: 0n };
   await simulateWithRetry(client, request);
   const hash = await walletClient.sendTransaction({ ...request, chain: ammoraChain });
   const receipt = await client.waitForTransactionReceipt({ hash });
@@ -566,20 +577,10 @@ export async function executeFinalCurveFill(snapshot, amountText, account) {
   const makePlan = async () => {
     const reviewed = await getReviewedCurveSnapshot(client, snapshot.curveAddress);
     if (Number(reviewed.state.status) !== 1) throw new Error('Curve is no longer Active; inspect its latest state before attempting final fill.');
-    const quote = await reviewed.sdk.quoteExactInputAtBlock(amountIn, false, reviewed.blockNumber);
-    const fill = classifyAmmoraV4ExactInputFill(quote, false);
-    if (fill.kind !== 'graduation-boundary' || quote.amountOut <= 0n) {
-      throw new Error('This order does not reach the Graduation boundary. No final-fill transaction was prepared.');
-    }
-    const plan = await reviewed.sdk.planSwapExactInput({
-      includedAmountIn: amountIn,
-      baseForQuote: false,
-      allowPartialFill: fill.allowPartialFill,
-      slippageBps: SLIPPAGE_BPS,
-      recipient: account,
-      deadline: await chainDeadline(client),
-    });
-    if (plan.quote.minimumAmountOut <= 0n) throw new Error('Minimum output rounds to zero.');
+    const plan = await buildCurvePlan(
+      client, snapshot.curveAddress, reviewed.state, reviewed.blockNumber, amountIn, 'buy', account,
+      { graduationBoundary: true },
+    );
     return { reviewed, plan };
   };
 
@@ -597,7 +598,7 @@ export async function executeFinalCurveFill(snapshot, amountText, account) {
     if (current < requirement.amount) throw new Error('Final-fill allowance is insufficient after approval.');
   }
   await assertLiveWallet(account);
-  const request = { account, to: plan.transaction.to, data: plan.transaction.data, value: plan.transaction.value ?? 0n };
+  const request = { account, to: plan.transaction.to, data: plan.transaction.data, value: 0n };
   await simulateWithRetry(client, request);
   const hash = await walletClient.sendTransaction({ ...request, chain: ammoraChain });
   const receipt = await client.waitForTransactionReceipt({ hash });
@@ -704,27 +705,6 @@ function poolErrorMessage(error) {
   return error?.shortMessage || text.split('\n')[0];
 }
 
-/**
- * ARL pool swaps are planned by the SDK's concentrated-pool client (`planSwapExactInput`). A plan only
- * describes the call, so a quote works even when the wallet does not yet hold the input token.
- */
-async function planPoolSwap(client, pool, tokenIn, amountIn, recipient) {
-  let plan;
-  try {
-    plan = await pool.planSwapExactInput({
-      tokenIn,
-      amountIn,
-      slippageBps: SLIPPAGE_BPS,
-      recipient,
-      deadline: await chainDeadline(client),
-    });
-  } catch (error) {
-    throw new Error(poolErrorMessage(error));
-  }
-  if (plan.quote.minimumAmountOut <= 0n) throw new Error('Minimum output rounds to zero; increase the order size or do not trade.');
-  return plan;
-}
-
 function poolSwapContext(snapshot, side, amountText) {
   if (Number(snapshot.state.status) !== 3 || snapshot.state.canonicalPool === zeroAddress) {
     throw new Error('The selected curve has no confirmed canonical ARL pool.');
@@ -738,30 +718,84 @@ function poolSwapContext(snapshot, side, amountText) {
     amountIn,
     inputDecimals,
     tokenIn: isSell ? snapshot.state.baseToken : snapshot.state.quoteToken,
-    tokenOut: isSell ? snapshot.state.quoteToken : snapshot.state.baseToken,
     inputSymbol: isSell ? snapshot.baseSymbol : snapshot.quoteSymbol,
     outputSymbol: isSell ? snapshot.quoteSymbol : snapshot.baseSymbol,
     outputDecimals: isSell ? snapshot.quoteDecimals : snapshot.baseDecimals,
   };
 }
 
+/**
+ * ARL pool swaps follow the official safe-swap example: `AmmoraSwapClient` created with the auto-route pool
+ * profiles, an exact-input plan quoted at the confirmed finalized block, direct-wallet execution.
+ */
+async function createPoolSwaps(client) {
+  return AmmoraSwapClient.create(client, {
+    deploymentCatalog: { [CHAIN_ID]: deployment },
+    factoryProfiles: giwaSepoliaAutoRoutePoolProfiles,
+  });
+}
+
+async function preparePoolSwap(client, swaps, context, pool, account) {
+  const quoteBlockNumber = await resolveAmmoraFinalizedHead([client], giwaSepoliaAutoRoute.finality);
+  return swaps.prepareExactIn({
+    model: 'concentrated',
+    pool,
+    tokenIn: context.tokenIn,
+    inputAsset: 'erc20',
+    amountIn: context.amountIn,
+    payer: account,
+    recipient: account,
+    slippageBps: SLIPPAGE_BPS,
+    executionMode: 'direct-wallet',
+    quoteBlockNumber,
+  });
+}
+
 export async function quoteGraduatedPool(snapshot, side, amountText, account) {
   assertAddress(account, 'Wallet address');
   const context = poolSwapContext(snapshot, side, amountText);
   const client = getPublicClient();
-  const pool = poolClient(client, snapshot.state.canonicalPool);
-  const plan = await planPoolSwap(client, pool, context.tokenIn, context.amountIn, account);
-  return {
-    amountIn: context.amountIn,
-    inputDecimals: context.inputDecimals,
-    inputSymbol: context.inputSymbol,
-    expectedAmountOut: plan.quote.amountOut,
-    minimumAmountOut: plan.quote.minimumAmountOut,
-    outputSymbol: context.outputSymbol,
-    outputDecimals: context.outputDecimals,
-    quoteBlockNumber: String(await client.getBlockNumber()),
-    approvalCount: (plan.approvalRequirements ?? []).length,
-  };
+  const pool = snapshot.state.canonicalPool;
+  try {
+    const swaps = await createPoolSwaps(client);
+    const prepared = await preparePoolSwap(client, swaps, context, pool, account);
+    return {
+      amountIn: context.amountIn,
+      inputDecimals: context.inputDecimals,
+      inputSymbol: context.inputSymbol,
+      expectedAmountOut: prepared.quote.expectedAmountOut,
+      minimumAmountOut: prepared.quote.minimumAmountOut,
+      outputSymbol: context.outputSymbol,
+      outputDecimals: context.outputDecimals,
+      quoteBlockNumber: String(prepared.quote.quoteBlockNumber),
+      approvalCount: prepared.approvalRequirements.length,
+    };
+  } catch (primaryError) {
+    // A quote only describes the call. If the official preparation step cannot run (for example because the
+    // wallet does not hold the input token yet), fall back to the SDK pool client's plan, which needs no balance.
+    try {
+      const plan = await poolClient(client, pool).planSwapExactInput({
+        tokenIn: context.tokenIn,
+        amountIn: context.amountIn,
+        slippageBps: SLIPPAGE_BPS,
+        recipient: account,
+        deadline: await chainDeadline(client),
+      });
+      return {
+        amountIn: context.amountIn,
+        inputDecimals: context.inputDecimals,
+        inputSymbol: context.inputSymbol,
+        expectedAmountOut: plan.quote.amountOut,
+        minimumAmountOut: plan.quote.minimumAmountOut,
+        outputSymbol: context.outputSymbol,
+        outputDecimals: context.outputDecimals,
+        quoteBlockNumber: String(await client.getBlockNumber()),
+        approvalCount: (plan.approvalRequirements ?? []).length,
+      };
+    } catch {
+      throw new Error(poolErrorMessage(primaryError));
+    }
+  }
 }
 
 export async function executeGraduatedPoolSwap(snapshot, side, amountText, account) {
@@ -774,41 +808,27 @@ export async function executeGraduatedPoolSwap(snapshot, side, amountText, accou
   const context = poolSwapContext(fresh, side, amountText);
   const client = getPublicClient();
   const walletClient = createConnectedWalletClient(account);
-  const pool = poolClient(client, fresh.state.canonicalPool);
 
-  // Plan first: if the pool cannot fill the order, fail before any wrap or approval prompt.
-  let plan = await planPoolSwap(client, pool, context.tokenIn, context.amountIn, account);
+  // Wrap first (buys only), so the SDK prepares the swap against the funded wallet.
   if (!context.isSell) await ensureWethBalance(client, walletClient, account, context.tokenIn, context.amountIn);
-  await ensureAllowances(client, walletClient, account, plan.approvalRequirements ?? []);
 
-  // Re-plan against fresh state after any wrap or approval; never sign stale calldata.
-  plan = await planPoolSwap(client, pool, context.tokenIn, context.amountIn, account);
-  for (const requirement of plan.approvalRequirements ?? []) {
-    const current = await client.readContract({
-      address: requirement.token, abi: erc20Abi, functionName: 'allowance', args: [account, requirement.spender],
-    });
-    if (current < requirement.amount) throw new Error('Required allowance is no longer available. Review and approve again.');
-  }
-
+  // As in the official example, receipt waiting enforces the reviewed 13-confirmation window while the real
+  // RPC head stays intact.
+  const executionClient = client.extend(() => ({
+    waitForTransactionReceipt: (request) => client.waitForTransactionReceipt({
+      ...request, confirmations: 13, retryCount: 0, timeout: 120_000, pollingInterval: 6000,
+    }),
+  }));
+  const swaps = await createPoolSwaps(executionClient);
+  const prepared = await preparePoolSwap(client, swaps, context, fresh.state.canonicalPool, account);
   await assertLiveWallet(account);
-  const request = { account, to: plan.transaction.to, data: plan.transaction.data, value: plan.transaction.value ?? 0n };
-  await simulateWithRetry(client, request);
-  const hash = await walletClient.sendTransaction({ ...request, chain: ammoraChain });
-  const receipt = await client.waitForTransactionReceipt({ hash });
-  if (receipt.status !== 'success') throw new Error('The pool swap transaction reverted. Transaction ' + hash);
-
-  const transfers = parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs: receipt.logs, strict: false })
-    .filter((log) => log.address.toLowerCase() === context.tokenOut.toLowerCase()
-      && log.args.to?.toLowerCase() === account.toLowerCase());
-  const received = transfers.reduce((sum, log) => sum + log.args.value, 0n);
-  if (received <= 0n) {
-    throw new Error('The swap receipt shows no output transfer to your wallet. Keep the transaction hash for review: ' + hash);
-  }
+  const result = await prepared.execute(walletClient, { onStatus: () => undefined });
+  if (!result.hash) throw new Error('SDK swap execution returned no transaction hash.');
   return {
     status: 'confirmed',
-    hash,
-    amountReceived: received.toString(),
-    expectedAmountOut: plan.quote.amountOut.toString(),
+    hash: result.hash,
+    amountReceived: result.amountReceived?.toString() ?? null,
+    expectedAmountOut: prepared.quote.expectedAmountOut.toString(),
     outputSymbol: context.outputSymbol,
     outputDecimals: context.outputDecimals,
   };
