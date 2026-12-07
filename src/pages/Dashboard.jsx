@@ -148,7 +148,7 @@ export default function Dashboard({
               <li>SDK Config Builder plus separate token and pre-graduation curve creation</li>
               <li>Active-curve ALC quotes/swaps and graduation-boundary final fill</li>
               <li>ReadyToMigrate transaction flow with receipt and canonical-pool verification</li>
-              <li>Post-migration concentrated ARL swaps planned by the SDK pool client</li>
+              <li>Post-migration concentrated ARL swaps through AmmoraSwapClient</li>
               <li>Creator/Partner FeeVault claims and manual NFT-based LP fee claims</li>
             </ul>
           </div>

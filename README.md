@@ -42,6 +42,30 @@ GitHub Actions (`.github/workflows/build.yml`) runs `npm ci`, `npm test` and `np
 
 The tests cover pure logic only. Wallet connection, signing and on-chain transactions need a real wallet and GIWA Sepolia test funds and are not covered by automated tests.
 
+## Alignment with the official Ammora reference
+
+The implementation was compared with the official `AmmoraLabs/ammora-examples` repository (`LAUNCHPAD.md`, `SDK-STATUS.md`, `src/quickstart/safe-swap.ts`, `src/launch/final-fill-and-graduate.ts`), which pins SDK 0.3.9 like this project.
+
+What matches the reference:
+
+- Explicit selection of the GIWA `auto-route` deployment, with runtime-pin and Explorer verification before wallet-facing steps; an Explorer failure is reported, never treated as success.
+- Token creation with `buildCreateAmmoraV4Launch` (Creator = connected wallet, native creation value from the Config's `poolCreationFee`) and receipt reconciliation with `parseAmmoraV4LaunchCreatedReceipt`.
+- Pre-graduation curve trades planned at the reviewed confirmed block (the official `planCurveAtBlock` approach): ordinary orders must be classified `full`, the final buy must be a `graduation-boundary` fill, and `swapExactInput` is encoded with the SDK's `ammoraLaunchPoolV4Abi` including the boundary flag.
+- The final buy and migration are separate transactions; the unused input of a final buy is reported as unused input, not as a refund payment.
+- Migration with `planMigrateAtBlock` and `parseAmmoraV4MigratedReceipt`.
+- ARL pool swaps with `AmmoraSwapClient` created with the auto-route pool profiles and quoted at the confirmed finalized block, executed in direct-wallet mode with the reviewed 13-confirmation receipt wait.
+- WETH wrapping through `deposit()` for only the needed amount (the official guide's wrap step).
+- FeeVault and LP position fee claims with the own-beneficiary `claimFor` path and `planClaimManagedConcentratedFees`.
+
+Where it differs, on purpose or by scope:
+
+- Curve and final-fill orders use 1% slippage (the reference uses 1% for the final fill and a configurable 0.5% default elsewhere).
+- The unused curve allowance after a final fill is not revoked automatically; the guide recommends revoking it to zero after reconciliation.
+- Atomic Config + token + first buy, Compounding, token vesting and fee-split vaults are not implemented (see limitations).
+- Wrapping and approvals are separate wallet prompts, and the final-fill/migration steps are separate user actions rather than a background migrator.
+
+These comparisons were made by reading the reference source. The on-chain flows themselves still need to be exercised with a real wallet.
+
 ## Competition review: 60-second walkthrough
 
 The homepage is designed to make the implementation scope and its verification boundaries inspectable without connecting a wallet.
@@ -84,11 +108,11 @@ The following workflows are implemented in the application and exposed through t
 - **Config Builder:** Preview and create a new immutable V4 Config from an enabled, reviewed concentrated/WETH template. The SDK derives the curve, destination liquidity, migration reserves, vesting allocation and total supply, then the app verifies the creation receipt against Registry storage.
 - **Config inspection and token launch:** Inspect an existing on-chain Config at a confirmed block, apply the supported GIWA V4 policy gates, prepare the SDK-built token and pre-graduation curve transaction, simulate it, and reconcile the LaunchCreated event with the reviewed Config identity.
 - **Launch discovery and curve inspection:** Scan the most recent 100,000 blocks for LaunchCreated events and inspect a curve's factory provenance, fee-policy binding, reserves, status and graduation progress at a confirmed block.
-- **Pre-graduation ALC trading:** Request confirmed-block buy/sell quotes for Active curves. Ordinary orders must fill completely; execution plans the order with the SDK (`planSwapExactInput`) against fresh state, applies 1% slippage protection, uses the chain clock for the deadline, requests only the SDK-required ERC-20 allowance, simulates the call (with retries for a lagging RPC node) and verifies the swap receipt.
+- **Pre-graduation ALC trading:** Request confirmed-block buy/sell quotes for Active curves. Ordinary orders must fill completely; execution plans the order at the reviewed confirmed block (the official `planCurveAtBlock` approach), derives the minimum output from the quote with 1% slippage, uses the chain clock for the deadline, requests only the required ERC-20 allowance, simulates the call (with retries for a lagging RPC node) and verifies the swap receipt.
 - **WETH wrapping for buys:** Curve and pool buys are paid in WETH. If the wallet holds less WETH than the order needs, the missing amount is wrapped from ETH in a separate, disclosed wallet transaction, keeping a small ETH reserve for gas. Sells and quotes never wrap.
-- **Graduation-boundary final fill:** Prepare a separate final-fill transaction only when the SDK classifies a buy as reaching the graduation boundary. The input is a maximum; the app parses consumed input, unused input/refund and output, then checks the resulting curve status.
+- **Graduation-boundary final fill:** Prepare a separate final-fill transaction only when the SDK classifies a buy as reaching the graduation boundary. The input is a maximum; the app parses consumed input, unused input and output, then checks the resulting curve status.
 - **Concentrated migration:** Submit migration as a separate wallet transaction only after the curve reports ReadyToMigrate. The migration receipt event is checked against the curve's confirmed status and canonical pool.
-- **Post-migration ARL swaps:** Quote and execute concentrated-pool swaps through the SDK pool client (`DammV2Client.planSwapExactInput`) with 1% slippage. A quote only describes the call, so it works before WETH is wrapped; execution re-plans after any wrap or approval, simulates, and reconciles the output from the receipt's token transfers.
+- **Post-migration ARL swaps:** Quote and execute concentrated-pool swaps through `AmmoraSwapClient` (auto-route pool profiles, quote at the confirmed finalized block, direct-wallet execution) with 1% slippage. If that preparation step cannot run, for example because the wallet holds no WETH yet, the quote falls back to the SDK pool client's plan, which needs no balance. For buys, missing WETH is wrapped first.
 - **Creator/Partner FeeVault claims:** Read claimable fees for a specified fee token and beneficiary, submit a wallet claim, and reconcile the received token transfers and remaining FeeVault balance.
 - **ARL LP position fee claims:** Claim fees for a supplied concentrated-position manager NFT token ID and pool. The app checks NFT ownership and pool binding, simulates the claim and verifies token transfers to the NFT owner.
 
@@ -184,4 +208,6 @@ The GitHub repository is linked to Vercel. Merges to `main` create production de
 
 ## License
 
-No license has been added yet, so all rights are reserved by the author. Do not assume this repository grants rights to reuse its source code or any third-party material it contains.
+Released under the [MIT License](LICENSE).
+
+`src/lib/runtime-pins.giwa.json` is taken from `AmmoraLabs/ammora-examples`, which is also MIT licensed (Copyright (c) 2026 Ammora Labs). Its copyright and permission notice apply to that file.
