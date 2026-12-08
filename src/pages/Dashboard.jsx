@@ -1,5 +1,5 @@
 import React from 'react';
-import { Panel, SectionTitle, StatCard, Status, Button, EmptyState } from '../components/Primitives.jsx';
+import { Panel, SectionTitle, Status, Button, EmptyState } from '../components/Primitives.jsx';
 import Icon from '../components/Icons.jsx';
 import { CHAIN_ID } from '../lib/ammora.js';
 import { shortAddress } from '../lib/wallet.js';
@@ -10,10 +10,9 @@ function timeLabel(value) {
 }
 
 export default function Dashboard({
-  walletAddress, walletChainId, drafts, activities, configReview, onNavigate,
+  walletAddress, walletChainId, activities, onNavigate,
   deploymentStatus, onVerifyDeployment, verificationBusy,
 }) {
-  const confirmed = activities.filter((item) => item.status === 'confirmed').length;
   const latest = activities.slice(0, 4);
   const verified = deploymentStatus?.status === 'verified';
 
@@ -45,13 +44,6 @@ export default function Dashboard({
           <span className="art-label art-label-a">CONFIG / V4</span><span className="art-label art-label-b">EXECUTION LAYER</span>
         </div>
       </section>
-
-      <div className="stat-grid">
-        <StatCard label="Saved Drafts" value={drafts.length} detail="Stored in This Browser" icon="vault" tone="blue" />
-        <StatCard label="Connected Wallet" value={walletAddress ? shortAddress(walletAddress) : 'Not Connected'} detail={walletAddress ? 'Wallet Account Detected' : 'Connect Your Wallet to Continue'} icon="wallet" tone="cyan" />
-        <StatCard label="Launch Transactions" value={activities.length} detail={confirmed + ' Confirmed'} icon="activity" tone="green" />
-        <StatCard label="Selected Config" value={configReview ? '#' + configReview.configId : '—'} detail={configReview ? 'Inspected at Block ' + configReview.blockNumber : 'No On-Chain Config Inspected'} icon="shield" tone="amber" />
-      </div>
 
       <section className="protocol-ribbon" aria-label="Protocol and deployment profile">
         <div className="protocol-fact">
@@ -187,8 +179,8 @@ export default function Dashboard({
         <div className="integrity-note"><Icon name="shield" size={16} /><span>This is an independent community build, not an official Ammora product. Token launch and post-launch tools are separate, state-gated wallet operations; the app does not imply that every curve, pool or account is eligible.</span></div>
       </Panel>
 
-      <Panel eyebrow="RECENT ACTIVITY" title="Latest Launch Activity" action={<Button variant="ghost" onClick={() => onNavigate('activity')}>View Activity <Icon name="arrow" size={14} /></Button>}>
-        {latest.length ? (
+      {latest.length > 0 && (
+        <Panel eyebrow="RECENT ACTIVITY" title="Latest Launch Activity" action={<Button variant="ghost" onClick={() => onNavigate('activity')}>View Activity <Icon name="arrow" size={14} /></Button>}>
           <div className="activity-list">
             {latest.map((item) => (
               <div className="activity-row" key={item.id}>
@@ -204,12 +196,8 @@ export default function Dashboard({
               </div>
             ))}
           </div>
-        ) : (
-          <EmptyState icon="activity" title="No Launch Activity Yet">
-            Only transactions submitted by this browser are recorded here. On-chain history is not indexed globally.
-          </EmptyState>
-        )}
-      </Panel>
+        </Panel>
+      )}
 
       <div className="integrity-note"><Icon name="shield" size={17} /><span><strong>Safety boundary</strong> — previews and local drafts are not deployments. A launch is marked reconciled only after a successful receipt and the SDK LaunchCreated event match the reviewed Config identity.</span></div>
     </div>

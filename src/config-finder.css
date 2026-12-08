@@ -1,0 +1,31 @@
+/* Config finder in Token Studio: lists recent V4 Configs and marks which ones the launch path accepts. */
+.config-finder {
+  display: grid;
+  gap: 12px;
+  margin-top: 6px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.config-finder-note {
+  margin: 0;
+  color: #8ea3b6;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.config-finder-list { display: grid; gap: 8px; }
+.config-finder-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(10, 25, 42, .6);
+}
+.config-finder-row strong { display: block; color: #edf6ff; font-size: 14px; }
+.config-finder-row small { display: block; margin-top: 2px; color: #8ea3b6; font-size: 12px; line-height: 1.5; }
+@media (max-width: 640px) {
+  .config-finder-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .config-finder-row > :last-child { grid-column: 1 / -1; }
+}

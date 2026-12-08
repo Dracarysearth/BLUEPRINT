@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Panel, SectionTitle, Field, Button, Status } from '../components/Primitives.jsx';
 import Icon from '../components/Icons.jsx';
+import { readConfigBatch, startConfigScan } from '../lib/configs.js';
 
 function raw(value) {
   if (value === null || value === undefined) return 'Not Exposed';
@@ -15,6 +16,11 @@ export default function TokenStudio({
   form, setForm, configReview, onInspectConfig, onSaveDraft, onPreview,
   onInvalidatePreview, onInvalidateConfigReview, busy, error, notice,
 }) {
+  const [scan, setScan] = useState(null);
+  const [foundConfigs, setFoundConfigs] = useState([]);
+  const [finding, setFinding] = useState(false);
+  const [finderError, setFinderError] = useState('');
+
   const update = (key, value) => {
     onInvalidatePreview?.();
     if (key === 'configId' && String(value) !== String(configReview?.configId ?? '')) {
@@ -22,11 +28,30 @@ export default function TokenStudio({
     }
     setForm((current) => ({ ...current, [key]: value }));
   };
+
+  // Reads the next few Configs from the V4 Registry, newest first, so people can pick one that is launchable.
+  const findConfigs = async () => {
+    setFinding(true);
+    setFinderError('');
+    try {
+      const state = scan || await startConfigScan();
+      const result = await readConfigBatch(state, (item) => {
+        setFoundConfigs((current) => current.some((entry) => entry.configId === item.configId) ? current : [...current, item]);
+      });
+      setScan({ blockNumber: state.blockNumber, cursor: result.cursor });
+    } catch (cause) {
+      setFinderError(cause?.shortMessage || cause?.message || 'Configs could not be read from the registry.');
+    } finally {
+      setFinding(false);
+    }
+  };
+
   const config = configReview?.entry?.config;
   const identity = configReview?.entry?.identity || {};
   const liquidity = config?.liquidityDistribution || {};
   const matched = Boolean(configReview && String(configReview.configId) === String(form.configId));
   const usable = Boolean(matched && configReview.entry.enabled && Number(form.decimals) === Number(config.tokenDecimals));
+  const scanDone = Boolean(scan && scan.cursor === '0');
 
   return (
     <div className="page-stack">
@@ -73,11 +98,39 @@ export default function TokenStudio({
 
         <Panel eyebrow="02 / LAUNCH CONFIGURATION" title="Choose an Existing V4 Config">
           <div className="config-select-row">
-            <Field label="V4 Config ID" hint="Enter a Config ID you have independently selected. No Config is selected automatically.">
+            <Field label="V4 Config ID" hint="Enter a Config ID you have independently selected, or find one below. No Config is selected automatically.">
               <input value={form.configId} onChange={(event) => update('configId', event.target.value.replace(/[^\d]/g, ''))} inputMode="numeric" placeholder="Enter Config ID" />
             </Field>
             <Button onClick={onInspectConfig} disabled={busy || !form.configId} icon="shield">{busy ? 'Inspecting…' : 'Inspect Config'}</Button>
           </div>
+
+          <div className="config-finder">
+            {!scanDone && (
+              <Button variant="secondary" onClick={findConfigs} disabled={finding} icon="search">
+                {finding ? 'Reading Configs…' : scan ? 'Scan Older Configs' : 'Find Launchable Configs'}
+              </Button>
+            )}
+            <p className="config-finder-note">
+              Don't know which Config ID to use? This reads the newest Configs from the V4 Registry and shows which ones this launch path accepts. Reading takes a few seconds per Config on the public RPC. Inspect a Config before launching; this list is only a shortcut.
+            </p>
+            {finderError && <div className="inline-error" role="alert"><Icon name="shield" size={16} />{finderError}</div>}
+            {foundConfigs.length > 0 && (
+              <div className="config-finder-list">
+                {foundConfigs.map((item) => (
+                  <div className="config-finder-row" key={item.configId}>
+                    <div>
+                      <strong>Config #{item.configId}</strong>
+                      <small>{item.usable ? 'Concentrated · WETH · ' + item.tokenDecimals + ' decimals' : item.reasons.join(' · ')}</small>
+                    </div>
+                    <Status tone={item.usable ? 'success' : 'neutral'}>{item.usable ? 'Launchable' : 'Not Usable'}</Status>
+                    {item.usable && <Button variant="secondary" onClick={() => update('configId', item.configId)}>Use Config</Button>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {scanDone && <p className="config-finder-note">All Configs in the registry have been read.</p>}
+          </div>
+
           {error && <div className="inline-error" role="alert"><Icon name="shield" size={16} />{error}</div>}
           {notice && <div className="inline-success" role="status"><Icon name="check" size={16} />{notice}</div>}
           {matched && (
