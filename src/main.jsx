@@ -6,6 +6,7 @@ import './index.css';
 import './responsive-fixes.css';
 import './polish.css';
 import './config-finder.css';
+import './studio-flow.css';
 
 createRoot(document.getElementById('root')).render(
   <React.StrictMode>
