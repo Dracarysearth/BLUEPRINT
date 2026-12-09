@@ -37,3 +37,41 @@ export function isPositiveIntegerString(value) {
 export function isValidTokenSymbol(value) {
   return /^[A-Za-z0-9]{2,12}$/.test(String(value ?? '').trim());
 }
+
+export const GIWA_WETH_ADDRESS = '0x4200000000000000000000000000000000000006';
+export const BLOCKED_CONFIG_ID = '6';
+export const BLOCKED_CONFIG_HASH = '0x6048908774397e0691bb0e19f72dabb790eb0d892d6081d3622b39e7f738e667';
+
+/**
+ * Why a V4 Config cannot be used by this workspace's launch path (an empty list means it can).
+ * Mirrors the launch gates: enabled, not the affected Config, concentrated migration, WETH quote asset,
+ * zero base threshold, positive quote threshold and supply, token decimals 6-9. The full on-chain
+ * inspection still runs before any launch; this only helps people find a Config worth inspecting.
+ */
+export function configIneligibilityReasons(entry) {
+  const config = entry?.config;
+  if (!config) return ['Config data unavailable'];
+  const reasons = [];
+  if (!entry.enabled) reasons.push('Disabled');
+  if (String(entry.configId) === BLOCKED_CONFIG_ID || String(entry.configHash ?? '').toLowerCase() === BLOCKED_CONFIG_HASH) {
+    reasons.push('Blocked by GIWA policy');
+  }
+  if (Number(config.migrationMode) !== 0) reasons.push('Not a concentrated Config');
+  if (String(config.quoteToken ?? '').toLowerCase() !== GIWA_WETH_ADDRESS) reasons.push('Quote asset is not WETH');
+  let baseThreshold;
+  let quoteThreshold;
+  let totalSupply;
+  try {
+    baseThreshold = BigInt(config.migrationBaseThreshold);
+    quoteThreshold = BigInt(config.migrationQuoteThreshold);
+    totalSupply = BigInt(config.totalSupply);
+  } catch {
+    reasons.push('Thresholds unreadable');
+    return reasons;
+  }
+  if (baseThreshold !== 0n) reasons.push('Base threshold is not zero');
+  if (quoteThreshold <= 0n || totalSupply <= 0n) reasons.push('Supply or quote threshold is zero');
+  const decimals = Number(config.tokenDecimals);
+  if (!Number.isInteger(decimals) || decimals < 6 || decimals > 9) reasons.push('Decimals outside 6\u20139');
+  return reasons;
+}

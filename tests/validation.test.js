@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BLOCKED_CONFIG_HASH,
+  GIWA_WETH_ADDRESS,
+  configIneligibilityReasons,
   isPositiveIntegerString,
   isValidTokenSymbol,
   validateMetadataUri,
@@ -44,4 +47,46 @@ test('token symbols are 2-12 letters or digits', () => {
   assert.equal(isValidTokenSymbol('TOOLONGSYMBOL1'), false);
   assert.equal(isValidTokenSymbol('BL UE'), false);
   assert.equal(isValidTokenSymbol('BL-UE'), false);
+});
+
+function eligibleEntry(overrides = {}, configOverrides = {}) {
+  return {
+    configId: 12n,
+    enabled: true,
+    configHash: '0x' + '11'.repeat(32),
+    config: {
+      quoteToken: GIWA_WETH_ADDRESS,
+      migrationMode: 0,
+      migrationBaseThreshold: 0n,
+      migrationQuoteThreshold: 10n ** 18n,
+      totalSupply: 10n ** 15n,
+      tokenDecimals: 6,
+      ...configOverrides,
+    },
+    ...overrides,
+  };
+}
+
+test('an enabled concentrated WETH Config with a zero base threshold is eligible', () => {
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry()), []);
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({}, { quoteToken: GIWA_WETH_ADDRESS.toUpperCase().replace('0X', '0x') })), []);
+});
+
+test('each unmet launch gate is reported as its own reason', () => {
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({ enabled: false })), ['Disabled']);
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({ configId: 6n })), ['Blocked by GIWA policy']);
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({ configHash: BLOCKED_CONFIG_HASH })), ['Blocked by GIWA policy']);
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({}, { migrationMode: 1 })), ['Not a concentrated Config']);
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({}, { quoteToken: '0x' + '22'.repeat(20) })), ['Quote asset is not WETH']);
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({}, { migrationBaseThreshold: 5n })), ['Base threshold is not zero']);
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({}, { migrationQuoteThreshold: 0n })), ['Supply or quote threshold is zero']);
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({}, { tokenDecimals: 18 })), ['Decimals outside 6\u20139']);
+});
+
+test('several problems are all listed and malformed data is reported without throwing', () => {
+  const reasons = configIneligibilityReasons(eligibleEntry({ enabled: false }, { migrationMode: 1 }));
+  assert.deepEqual(reasons, ['Disabled', 'Not a concentrated Config']);
+  assert.deepEqual(configIneligibilityReasons(eligibleEntry({}, { totalSupply: 'not-a-number' })), ['Thresholds unreadable']);
+  assert.deepEqual(configIneligibilityReasons(null), ['Config data unavailable']);
+  assert.deepEqual(configIneligibilityReasons({ enabled: true }), ['Config data unavailable']);
 });
