@@ -21,6 +21,7 @@ import {
   createId,
   loadActivity,
   loadDrafts,
+  ownerKey,
   persistActivity,
   persistDrafts,
   upsertDraft,
@@ -33,6 +34,7 @@ const blankForm = {
   name: '',
   symbol: '',
   description: '',
+  logoUrl: '',
   totalSupply: '',
   decimals: '6',
   metadataURI: '',
@@ -42,8 +44,9 @@ const blankForm = {
 export default function App() {
   const [page, setPage] = useState('dashboard');
   const [form, setForm] = useState(blankForm);
-  const [drafts, setDrafts] = useState(() => loadDrafts());
-  const [activities, setActivities] = useState(() => loadActivity());
+  const [drafts, setDrafts] = useState([]);
+  const [activities, setActivities] = useState([]);
+  const [dataOwner, setDataOwner] = useState(null);
   const [activeDraftId, setActiveDraftId] = useState(null);
   const [walletAddress, setWalletAddress] = useState(null);
   const [walletChainId, setWalletChainId] = useState(null);
@@ -60,6 +63,10 @@ export default function App() {
   const [activityStorageWarning, setActivityStorageWarning] = useState(false);
   const toastTimer = useRef(null);
 
+  // Drafts and the activity log belong to the connected wallet. Switching or disconnecting a wallet loads
+  // that wallet's own data (or the guest bucket), so nobody sees another wallet's tokens or history.
+  const owner = ownerKey(walletAddress);
+
   const notify = useCallback((message) => {
     setToast(message);
     window.clearTimeout(toastTimer.current);
@@ -73,10 +80,19 @@ export default function App() {
     window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
   }, [page]);
 
-  // The Activity Log is documented as this browser's transaction journal, so keep it persisted.
   useEffect(() => {
-    setActivityStorageWarning(!persistActivity(activities.slice(0, MAX_STORED_ACTIVITIES)));
-  }, [activities]);
+    setDrafts(loadDrafts(owner));
+    setActivities(loadActivity(owner));
+    setActiveDraftId(null);
+    setDataOwner(owner);
+  }, [owner]);
+
+  // The Activity Log is this wallet's transaction journal. Only write it once the data in memory belongs to
+  // the current owner, so one wallet's entries can never be saved under another wallet.
+  useEffect(() => {
+    if (dataOwner !== owner) return;
+    setActivityStorageWarning(!persistActivity(activities.slice(0, MAX_STORED_ACTIVITIES), owner));
+  }, [activities, dataOwner, owner]);
 
   useEffect(() => {
     let mounted = true;
@@ -135,6 +151,9 @@ export default function App() {
     try { await disconnectWallet(); } catch (error) { notify(error?.shortMessage || error?.message || 'Wallet disconnect failed.'); return; }
     setWalletAddress(null);
     setWalletChainId(null);
+    setConfigReview(null);
+    setPendingLaunch(null);
+    setDeployResult(null);
     notify('Wallet disconnected from this app.');
   };
 
@@ -171,14 +190,17 @@ export default function App() {
     setPreviewError('');
   }, []);
 
-  const onInspectConfig = async () => {
+  // `idOverride` lets Token Studio inspect a Config it just picked automatically. Button clicks pass an event
+  // object, which is ignored.
+  const onInspectConfig = async (idOverride) => {
+    const configId = typeof idOverride === 'string' ? idOverride : form.configId;
     onInvalidatePreview();
     setConfigReview(null);
     setBusy(true);
     setStudioError('');
     setStudioNotice('');
     try {
-      const review = await inspectLaunchConfig(form.configId);
+      const review = await inspectLaunchConfig(configId);
       setConfigReview(review);
       setDeploymentStatus(review.deploymentVerification || { status: 'not_run' });
       setForm((current) => ({ ...current, decimals: String(review.entry.config.tokenDecimals) }));
@@ -197,13 +219,13 @@ export default function App() {
   const onSaveDraft = () => {
     const id = activeDraftId || createId();
     const next = upsertDraft(drafts, { ...form, id });
-    if (!persistDrafts(next)) {
+    if (!persistDrafts(next, owner)) {
       notify('Browser storage is unavailable or full. The draft was not saved.');
       return;
     }
     setDrafts(next);
     setActiveDraftId(id);
-    notify('Local draft saved in this browser.');
+    notify('Local draft saved for this wallet in this browser.');
   };
 
   const onNewDraft = () => {
@@ -235,7 +257,7 @@ export default function App() {
     const draft = drafts.find((item) => item.id === id);
     if (!window.confirm('Delete the local draft ' + (draft?.name || 'Untitled token') + '?')) return;
     const next = drafts.filter((item) => item.id !== id);
-    if (!persistDrafts(next)) {
+    if (!persistDrafts(next, owner)) {
       notify('Browser storage is unavailable. The draft was not deleted.');
       return;
     }
@@ -369,7 +391,7 @@ export default function App() {
   const walletNotice = useMemo(() => {
     if (!walletAddress) return 'Testnet only. Connect your wallet to inspect an on-chain Config and prepare a transaction.';
     if (walletChainId !== CHAIN_ID) return 'The wallet is connected to chain ' + walletChainId + '. Switch to GIWA Sepolia (' + CHAIN_ID + ') before simulating or signing.';
-    return 'Connected to GIWA Sepolia. Local drafts are not on-chain Configs. Review the selected Config before preparing a launch.';
+    return 'Connected to GIWA Sepolia. Your drafts and activity are private to this wallet in this browser.';
   }, [walletAddress, walletChainId]);
 
   let content;
@@ -377,6 +399,7 @@ export default function App() {
     case 'token':
       content = <TokenStudio
         form={form} setForm={setForm} configReview={configReview}
+        walletAddress={walletAddress} onConnect={onConnect}
         onInvalidatePreview={onInvalidatePreview}
         onInvalidateConfigReview={() => { setConfigReview(null); setDeploymentStatus({ status: 'not_run' }); }}
         onInspectConfig={onInspectConfig} onSaveDraft={onSaveDraft} onPreview={onPreview}
@@ -402,7 +425,7 @@ export default function App() {
     default:
       content = <Dashboard
         walletAddress={walletAddress} walletChainId={walletChainId}
-        drafts={drafts} activities={activities} configReview={configReview} onNavigate={setPage}
+        activities={activities} onNavigate={setPage}
         deploymentStatus={deploymentStatus} onVerifyDeployment={onVerifyDeployment}
         verificationBusy={verificationBusy}
       />;
