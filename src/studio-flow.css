@@ -1,40 +1,41 @@
-/* Token Studio flow: three-step guide, optional sections and inline field feedback. */
-.studio-steps {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.studio-step {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 14px 16px;
+/* Token Studio flow: logo field, Config status, optional sections and inline field feedback. */
+.logo-row { display: flex; align-items: center; gap: 14px; }
+.logo-row input { flex: 1 1 auto; min-width: 0; }
+.logo-preview {
+  flex: 0 0 auto;
+  width: 56px;
+  height: 56px;
   border: 1px solid var(--line);
   border-radius: 14px;
-  background: rgba(10, 25, 42, .55);
-  opacity: .62;
-  transition: opacity .2s ease, border-color .2s ease, background .2s ease;
+  background: rgba(10, 25, 42, .6);
+  object-fit: cover;
 }
-.studio-step.is-current { opacity: 1; border-color: rgba(87, 190, 255, .45); background: rgba(53, 150, 220, .12); }
-.studio-step.is-done { opacity: 1; border-color: rgba(70, 200, 140, .4); }
-.studio-step strong { display: block; color: #edf6ff; font-size: 14px; }
-.studio-step small { display: block; margin-top: 2px; color: #8ea3b6; font-size: 12px; line-height: 1.45; }
-.studio-step-number {
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 28px;
-  height: 28px;
+.logo-preview--empty { display: grid; place-items: center; color: #6f88a0; }
+.token-logo {
+  width: 76px;
+  height: 76px;
+  margin: 0 auto;
+  border: 1px solid rgba(105, 204, 255, .4);
   border-radius: 50%;
-  border: 1px solid rgba(105, 204, 255, .5);
-  color: #9fdcff;
-  font-size: 13px;
-  font-weight: 700;
+  object-fit: cover;
+  background: rgba(10, 25, 42, .6);
 }
-.studio-step.is-done .studio-step-number { background: rgba(70, 200, 140, .18); border-color: rgba(70, 200, 140, .6); color: #7be3b0; }
+
+.config-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(10, 25, 42, .5);
+  color: #cfe6f7;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.config-status > span { flex: 1 1 220px; min-width: 0; }
+.config-status.is-ready { border-color: rgba(70, 200, 140, .45); }
 
 .studio-help {
   margin-top: 14px;
@@ -44,18 +45,7 @@
   background: rgba(10, 25, 42, .45);
 }
 .studio-help summary { cursor: pointer; color: #cfe6f7; font-size: 13.5px; font-weight: 600; }
-.studio-help[open] summary { margin-bottom: 10px; }
-.studio-help p { margin: 0 0 10px; color: #8ea3b6; font-size: 13px; line-height: 1.6; }
-.studio-help pre {
-  margin: 0 0 10px;
-  padding: 12px;
-  overflow-x: auto;
-  border-radius: 10px;
-  background: rgba(4, 12, 22, .7);
-  color: #cfe6f7;
-  font-size: 12px;
-  line-height: 1.55;
-}
+.studio-help[open] > summary { margin-bottom: 12px; }
 
 .field-feedback {
   margin: -4px 0 0;
@@ -64,9 +54,4 @@
   line-height: 1.5;
 }
 
-.studio-actions { display: grid; gap: 12px; }
 .studio-grid input[readonly] { opacity: .75; cursor: default; }
-
-@media (max-width: 760px) {
-  .studio-steps { grid-template-columns: minmax(0, 1fr); }
-}
