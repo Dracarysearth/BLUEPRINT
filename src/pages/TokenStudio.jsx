@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Panel, SectionTitle, Field, Button, Status } from '../components/Primitives.jsx';
 import Icon from '../components/Icons.jsx';
 import { readConfigBatch, startConfigScan } from '../lib/configs.js';
+import { isValidTokenSymbol, validateMetadataUri } from '../lib/validation.js';
 
 function raw(value) {
   if (value === null || value === undefined) return 'Not Exposed';
@@ -20,6 +21,7 @@ export default function TokenStudio({
   const [foundConfigs, setFoundConfigs] = useState([]);
   const [finding, setFinding] = useState(false);
   const [finderError, setFinderError] = useState('');
+  const [templateCopied, setTemplateCopied] = useState(false);
 
   const update = (key, value) => {
     onInvalidatePreview?.();
@@ -53,35 +55,95 @@ export default function TokenStudio({
   const usable = Boolean(matched && configReview.entry.enabled && Number(form.decimals) === Number(config.tokenDecimals));
   const scanDone = Boolean(scan && scan.cursor === '0');
 
+  // Required token details, checked as the person types.
+  const nameOk = form.name.trim().length >= 2;
+  const symbolOk = isValidTokenSymbol(form.symbol);
+  let metadataError = '';
+  if (form.metadataURI.trim()) {
+    try { validateMetadataUri(form.metadataURI); } catch (cause) { metadataError = cause.message; }
+  }
+  const metadataOk = Boolean(form.metadataURI.trim()) && !metadataError;
+  const detailsDone = nameOk && symbolOk && metadataOk;
+
+  const missing = [];
+  if (!nameOk) missing.push('Enter a token name (at least 2 characters).');
+  if (!symbolOk) missing.push('Enter a symbol with 2–12 letters or numbers.');
+  if (!metadataOk) missing.push('Add a valid metadata link (HTTPS, IPFS or Arweave).');
+  if (!usable) missing.push(matched ? 'The inspected Config must be enabled and match the token decimals.' : 'Find a Config and press Inspect Config.');
+
+  const metadataTemplate = JSON.stringify({
+    name: form.name.trim() || 'Your Token Name',
+    symbol: form.symbol.trim() || 'SYMBOL',
+    description: form.description.trim() || 'A short description of your token.',
+    image: 'https://your-host.example/logo.png',
+  }, null, 2);
+
+  const copyTemplate = async () => {
+    try {
+      await navigator.clipboard.writeText(metadataTemplate);
+      setTemplateCopied(true);
+      window.setTimeout(() => setTemplateCopied(false), 2500);
+    } catch {
+      setTemplateCopied(false);
+    }
+  };
+
   return (
     <div className="page-stack">
-      <SectionTitle kicker="TOKEN SETUP / 02" title="Token Studio" description="Prepare your token details, inspect a live V4 Config and review the exact settings that will govern the launch." right={<Status tone={usable ? 'success' : 'neutral'}>{usable ? 'Config Checked' : 'Review Required'}</Status>} />
+      <SectionTitle kicker="TOKEN SETUP / 02" title="Token Studio" description="Describe your token, choose a launchable Config and review the launch before your wallet opens." right={<Status tone={usable && detailsDone ? 'success' : 'neutral'}>{usable && detailsDone ? 'Ready to Review' : 'Setup in Progress'}</Status>} />
+
+      <ol className="studio-steps" aria-label="Launch steps">
+        <li className={'studio-step ' + (detailsDone ? 'is-done' : 'is-current')}>
+          <span className="studio-step-number">{detailsDone ? <Icon name="check" size={14} /> : '1'}</span>
+          <div><strong>Describe Your Token</strong><small>Name, symbol and metadata link</small></div>
+        </li>
+        <li className={'studio-step ' + (usable ? 'is-done' : detailsDone ? 'is-current' : '')}>
+          <span className="studio-step-number">{usable ? <Icon name="check" size={14} /> : '2'}</span>
+          <div><strong>Choose a Config</strong><small>Find a launchable Config and inspect it</small></div>
+        </li>
+        <li className={'studio-step ' + (usable && detailsDone ? 'is-current' : '')}>
+          <span className="studio-step-number">3</span>
+          <div><strong>Review and Launch</strong><small>Simulate, then confirm in your wallet</small></div>
+        </li>
+      </ol>
 
       {/* Each row holds two cards of equal width and equal height. */}
       <div className="studio-grid token-studio-grid">
-        <Panel className="token-studio-info-panel" eyebrow="01 / TOKEN DETAILS" title="Token Information">
+        <Panel className="token-studio-info-panel" eyebrow="STEP 1" title="Describe Your Token">
           <div className="form-grid token-studio-form-grid">
             <Field className="token-studio-field" label="Token Name">
-              <input value={form.name} onChange={(event) => update('name', event.target.value)} placeholder="e.g. Example Token" maxLength={64} />
+              <input value={form.name} onChange={(event) => update('name', event.target.value)} placeholder="e.g. Blue Current" maxLength={64} autoComplete="off" />
             </Field>
-            <Field className="token-studio-field" label="Token Symbol" hint="2–12 alphanumeric characters">
-              <input value={form.symbol} onChange={(event) => update('symbol', event.target.value.toUpperCase())} placeholder="e.g. BLUE" maxLength={12} />
+            <Field className="token-studio-field" label="Token Symbol" hint="2–12 letters or numbers">
+              <input value={form.symbol} onChange={(event) => update('symbol', event.target.value.toUpperCase())} placeholder="e.g. BLUE" maxLength={12} autoComplete="off" />
             </Field>
-            <Field className="token-studio-field" label="Supply Planning Note" hint="For your reference only. This value is not sent on-chain; the selected immutable Config determines the launch supply.">
-              <input value={form.totalSupply} onChange={(event) => update('totalSupply', event.target.value)} inputMode="decimal" placeholder="1000000000" />
+            <Field label="Metadata Link" className="token-studio-field token-studio-field--full field-full" hint="A link to the JSON file that describes your token (HTTPS, IPFS or Arweave).">
+              <input value={form.metadataURI} onChange={(event) => update('metadataURI', event.target.value)} placeholder="ipfs://… or https://…" autoComplete="off" spellCheck="false" />
             </Field>
-            <Field className="token-studio-field" label="Token Decimals" hint={config ? 'Selected Config requires ' + config.tokenDecimals : 'Inspect a Config to confirm the required decimals'}>
-              <select value={form.decimals} onChange={(event) => update('decimals', event.target.value)}>
-                <option value="6">6 Decimals</option><option value="7">7 Decimals</option><option value="8">8 Decimals</option><option value="9">9 Decimals</option>
-              </select>
-            </Field>
-            <Field label="Project Description" className="token-studio-field token-studio-field--full field-full" hint="Saved in this browser's draft. Publish the final description in the metadata document referenced by the URI.">
-              <textarea value={form.description} onChange={(event) => update('description', event.target.value)} placeholder="Describe the token, its purpose and the community behind it." rows={3} maxLength={500} />
-            </Field>
-            <Field label="Metadata URI" className="token-studio-field token-studio-field--full field-full" hint="Use an HTTPS, IPFS or Arweave URI. Host the metadata document separately before launching.">
-              <input value={form.metadataURI} onChange={(event) => update('metadataURI', event.target.value)} placeholder="ipfs://… or https://…" />
+            {metadataError && <div className="field-feedback token-studio-field--full field-full" role="alert">{metadataError}</div>}
+            <Field className="token-studio-field" label="Token Decimals" hint={config ? 'Set by the selected Config.' : 'Filled in when you inspect a Config.'}>
+              <input value={form.decimals} readOnly aria-readonly="true" />
             </Field>
           </div>
+
+          <details className="studio-help">
+            <summary>What is a metadata link? <Icon name="chevron" size={15} /></summary>
+            <p>The launch stores a link to a small JSON file that describes your token. Upload a file like the example below (for example to IPFS), then paste its link above. Check the official launchpad guide for any extra fields you need.</p>
+            <pre>{metadataTemplate}</pre>
+            <Button variant="secondary" onClick={copyTemplate} icon="copy">{templateCopied ? 'Copied' : 'Copy Example'}</Button>
+          </details>
+
+          <details className="studio-help">
+            <summary>Optional notes (saved only in this browser) <Icon name="chevron" size={15} /></summary>
+            <div className="form-grid token-studio-form-grid">
+              <Field label="Project Description" className="token-studio-field token-studio-field--full field-full" hint="Shown in the preview. Put the final description in your metadata file.">
+                <textarea value={form.description} onChange={(event) => update('description', event.target.value)} placeholder="What is this token for?" rows={3} maxLength={500} />
+              </Field>
+              <Field className="token-studio-field" label="Supply Note" hint="Not sent on-chain. The Config decides the supply.">
+                <input value={form.totalSupply} onChange={(event) => update('totalSupply', event.target.value)} inputMode="decimal" placeholder="1000000000" />
+              </Field>
+            </div>
+          </details>
         </Panel>
 
         <Panel className="token-card-panel token-studio-preview-panel" eyebrow="LIVE PREVIEW" title="Token Preview">
@@ -96,23 +158,14 @@ export default function TokenStudio({
           </div>
         </Panel>
 
-        <Panel eyebrow="02 / LAUNCH CONFIGURATION" title="Choose an Existing V4 Config">
-          <div className="config-select-row">
-            <Field label="V4 Config ID" hint="Enter a Config ID you have independently selected, or find one below. No Config is selected automatically.">
-              <input value={form.configId} onChange={(event) => update('configId', event.target.value.replace(/[^\d]/g, ''))} inputMode="numeric" placeholder="Enter Config ID" />
-            </Field>
-            <Button onClick={onInspectConfig} disabled={busy || !form.configId} icon="shield">{busy ? 'Inspecting…' : 'Inspect Config'}</Button>
-          </div>
-
+        <Panel eyebrow="STEP 2" title="Choose a Config">
+          <p className="config-finder-note">A Config sets the token's supply, fees and graduation rules. Press the button to see which recent Configs this launch path accepts, then pick one.</p>
           <div className="config-finder">
             {!scanDone && (
               <Button variant="secondary" onClick={findConfigs} disabled={finding} icon="search">
                 {finding ? 'Reading Configs…' : scan ? 'Scan Older Configs' : 'Find Launchable Configs'}
               </Button>
             )}
-            <p className="config-finder-note">
-              Don't know which Config ID to use? This reads the newest Configs from the V4 Registry and shows which ones this launch path accepts. Reading takes a few seconds per Config on the public RPC. Inspect a Config before launching; this list is only a shortcut.
-            </p>
             {finderError && <div className="inline-error" role="alert"><Icon name="shield" size={16} />{finderError}</div>}
             {foundConfigs.length > 0 && (
               <div className="config-finder-list">
@@ -129,6 +182,13 @@ export default function TokenStudio({
               </div>
             )}
             {scanDone && <p className="config-finder-note">All Configs in the registry have been read.</p>}
+          </div>
+
+          <div className="config-select-row">
+            <Field label="Config ID" hint="Pick one above, or type an ID you already know.">
+              <input value={form.configId} onChange={(event) => update('configId', event.target.value.replace(/[^\d]/g, ''))} inputMode="numeric" placeholder="e.g. 12" autoComplete="off" />
+            </Field>
+            <Button onClick={onInspectConfig} disabled={busy || !form.configId} icon="shield">{busy ? 'Inspecting…' : 'Inspect Config'}</Button>
           </div>
 
           {error && <div className="inline-error" role="alert"><Icon name="shield" size={16} />{error}</div>}
@@ -151,17 +211,17 @@ export default function TokenStudio({
           {Number(form.configId) === 6 && <div className="inline-error" role="alert"><Icon name="shield" size={16} />Config #6 is affected and blocked for new launches on this GIWA registry.</div>}
         </Panel>
 
-        <Panel eyebrow="TRANSACTION SCOPE" title="What This Launch Uses">
+        <Panel eyebrow="WHAT HAPPENS NEXT" title="What This Launch Uses">
           <div className="scope-list">
             <div><Icon name="check" /><span>Launch builder: <b>buildCreateAmmoraV4Launch</b></span></div>
             <div><Icon name="check" /><span>Selected SDK deployment: <b>GIWA auto-route V4</b></span></div>
             <div><Icon name="check" /><span>Creator address: <b>connected wallet</b></span></div>
-            <div className="scope-muted"><Icon name="clock" /><span>The supply planning note is not a launch argument. The selected Config defines the on-chain supply and launch economics.</span></div>
+            <div className="scope-muted"><Icon name="clock" /><span>The selected Config defines the on-chain supply and launch economics. Nothing is sent to your wallet until you review and simulate the transaction.</span></div>
           </div>
         </Panel>
 
         {matched && (
-          <Panel className="studio-grid-full" eyebrow="03 / IMMUTABLE LAUNCH SETTINGS" title="Full Config Review">
+          <Panel className="studio-grid-full" eyebrow="CONFIG DETAILS" title="Full Config Review">
             <div className="policy-readout-grid">
               <div><small>Quote Token</small><strong className="mono">{raw(config.quoteToken)}</strong></div>
               <div><small>Config Owner</small><strong className="mono">{raw(identity.owner)}</strong></div>
@@ -197,9 +257,17 @@ export default function TokenStudio({
           </Panel>
         )}
 
-        <div className="form-actions studio-grid-full">
-          <Button variant="secondary" onClick={onSaveDraft} icon="vault">Save Draft</Button>
-          <Button onClick={onPreview} disabled={!usable || busy} icon="arrow">Review Launch</Button>
+        <div className="studio-grid-full studio-actions">
+          {missing.length > 0 && (
+            <div className="inline-warning" role="status">
+              <strong>Still needed before you can review the launch:</strong>
+              {missing.map((item) => <div key={item}>• {item}</div>)}
+            </div>
+          )}
+          <div className="form-actions">
+            <Button variant="secondary" onClick={onSaveDraft} icon="vault">Save Draft</Button>
+            <Button onClick={onPreview} disabled={missing.length > 0 || busy} icon="arrow">Review Launch</Button>
+          </div>
         </div>
       </div>
     </div>
