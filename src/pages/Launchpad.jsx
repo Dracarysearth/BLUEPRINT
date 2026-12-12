@@ -57,13 +57,27 @@ export default function Launchpad({ configReview, onNavigate, walletAddress, wal
       setScanWarnings(result.warnings);
       setScanBlock(result.head);
     } catch (cause) {
-      setError(cause?.shortMessage || cause?.message || 'Recent launches could not be loaded.');
+      setError(cause?.shortMessage || cause?.message || 'Your launches could not be loaded.');
     } finally {
       setScanning(false);
     }
   }, []);
 
-  useEffect(() => { void refreshLaunches(); }, [refreshLaunches]);
+  // Only the connected wallet's own launches are listed. Nothing is scanned until a wallet is connected, and
+  // switching or disconnecting the wallet clears the list.
+  useEffect(() => {
+    if (walletAddress) {
+      void refreshLaunches();
+    } else {
+      setLaunches([]);
+      setScanWarnings([]);
+      setScanBlock('');
+    }
+  }, [walletAddress, refreshLaunches]);
+
+  const myLaunches = useMemo(() => (walletAddress
+    ? launches.filter((item) => String(item.creator || '').toLowerCase() === walletAddress.toLowerCase())
+    : []), [launches, walletAddress]);
 
   const loadCurve = useCallback(async (value) => {
     setBusy(true);
@@ -282,7 +296,7 @@ export default function Launchpad({ configReview, onNavigate, walletAddress, wal
       <SectionTitle
         kicker="V4 / LIVE WORKSPACE"
         title="Launchpad & Curve Terminal"
-        description="Discover launches from the selected V4 factory, inspect live ALC state, request SDK quotes and trade only when the curve is Active."
+        description="Find the tokens you launched, inspect live ALC state, request SDK quotes and trade only when the curve is Active."
         right={<div className="hero-tag"><span className="hero-tag-dot" />GIWA SEPOLIA · TESTNET</div>}
       />
 
@@ -351,13 +365,13 @@ export default function Launchpad({ configReview, onNavigate, walletAddress, wal
         </>
       ) : (
         <>
-          <Panel eyebrow="ON-CHAIN DISCOVERY" title="Recent V4 Launches" action={<Button variant="secondary" onClick={refreshLaunches} disabled={scanning} icon="refresh">{scanning ? 'Scanning…' : 'Refresh'}</Button>}>
-            <p className="panel-description">LaunchCreated events are read from the SDK-selected auto-route V4 factory. This list is limited to the most recent 100,000 blocks; it is not a global token directory.</p>
+          <Panel eyebrow="YOUR TOKENS" title="Your Launches" action={<Button variant="secondary" onClick={refreshLaunches} disabled={scanning || !walletAddress} icon="refresh">{scanning ? 'Scanning…' : 'Refresh'}</Button>}>
+            <p className="panel-description">Tokens created by your connected wallet in the most recent 100,000 blocks. Launches from other wallets are not listed here.</p>
             {scanBlock && <div className="readout-line"><span>Scanned Through Block</span><strong className="mono">{scanBlock}</strong></div>}
             {scanWarnings.length > 0 && <div className="inline-warning">{scanWarnings.length} block range(s) could not be read. The list may be incomplete; refresh after RPC recovery.</div>}
-            {launches.length ? (
+            {myLaunches.length ? (
               <div className="launch-discovery-list">
-                {launches.map((item) => (
+                {myLaunches.map((item) => (
                   <button className="launch-discovery-row" key={item.curve} onClick={() => void loadCurve(item.curve)}>
                     <span className="launch-discovery-symbol">{String(item.symbol || '??').slice(0, 3)}</span>
                     <span className="launch-discovery-copy">
@@ -368,9 +382,14 @@ export default function Launchpad({ configReview, onNavigate, walletAddress, wal
                   </button>
                 ))}
               </div>
+            ) : !walletAddress ? (
+              <EmptyState icon="wallet" title="Connect Your Wallet">
+                Connect your wallet to see the tokens you launched.
+                <div className="center-action"><Button onClick={onConnect} icon="wallet">Connect Wallet</Button></div>
+              </EmptyState>
             ) : (
-              <EmptyState icon="activity" title={scanning ? 'Scanning Recent Blocks' : 'No Recent Launches Found'}>
-                {scanning ? 'Reading LaunchCreated events from GIWA Sepolia.' : 'No launches were found in the scanned block range. You can inspect a curve address directly below.'}
+              <EmptyState icon="activity" title={scanning ? 'Scanning Recent Blocks' : 'No Launches Found for This Wallet'}>
+                {scanning ? 'Reading your launches from GIWA Sepolia.' : 'This wallet has not launched a token in the scanned block range. Create one in Token Studio, or paste a curve address below to inspect it.'}
               </EmptyState>
             )}
           </Panel>
