@@ -7,12 +7,14 @@ import {
   verifyAmmoraV4CoreAtBlock,
 } from '@ammora-protocol/sdk';
 import { getPublicClient } from './ammora.js';
-import { configIneligibilityReasons } from './validation.js';
+import { configIneligibilityReasons, isPositiveIntegerString } from './validation.js';
 
 const launch = giwaSepoliaAutoRouteDeployment.contracts.launch;
 
 // Each Config needs several contract reads, and the public RPC is paced, so Configs are read in small batches.
 export const CONFIG_BATCH_SIZE = 4;
+const MAX_BATCHES = 5;
+const CACHE_KEY = 'ammora-blueprint:launchable-config:v1';
 
 /**
  * Starts a read-only scan of the V4 Config Registry: one confirmed snapshot, the V4 core identity check
@@ -56,4 +58,43 @@ export async function readConfigBatch({ blockNumber, cursor }, onItem) {
     id -= 1n;
   }
   return { items, cursor: String(id) };
+}
+
+/**
+ * Finds the newest Config that passes the launch gates (up to MAX_BATCHES batches). `onProgress` receives the
+ * number of Configs checked so far. Throws a readable error when none qualifies.
+ */
+export async function findLaunchableConfigId(onProgress) {
+  let state = await startConfigScan();
+  let checked = 0;
+  for (let round = 0; round < MAX_BATCHES; round += 1) {
+    const result = await readConfigBatch(state, () => {
+      checked += 1;
+      onProgress?.(checked);
+    });
+    const first = result.items.find((item) => item.usable);
+    if (first) return first.configId;
+    state = { blockNumber: state.blockNumber, cursor: result.cursor };
+    if (state.cursor === '0') break;
+  }
+  throw new Error('No launchable Config was found in the registry right now. Please try again in a few minutes.');
+}
+
+// The last Config that passed inspection is remembered in this browser, so the next launch skips the search.
+// It is public registry information, not personal data, and it is verified again before every launch.
+export function readCachedConfigId() {
+  try {
+    const value = window.localStorage.getItem(CACHE_KEY);
+    return isPositiveIntegerString(value) ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+export function rememberConfigId(configId) {
+  try { window.localStorage.setItem(CACHE_KEY, String(configId)); } catch { /* storage unavailable */ }
+}
+
+export function forgetConfigId() {
+  try { window.localStorage.removeItem(CACHE_KEY); } catch { /* storage unavailable */ }
 }
