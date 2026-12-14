@@ -16,6 +16,8 @@ import {
   simulateLaunchPreview,
   verifyDeployment,
 } from './lib/ammora.js';
+import { findLaunchableConfigId, forgetConfigId, readCachedConfigId, rememberConfigId } from './lib/configs.js';
+import { buildMetadataUri } from './lib/metadata.js';
 import { connectWallet, readWalletSnapshot, getInjectedProvider, switchToGiwaSepolia, disconnectWallet } from './lib/wallet.js';
 import {
   createId,
@@ -57,7 +59,7 @@ export default function App() {
   const [deployResult, setDeployResult] = useState(null);
   const [busy, setBusy] = useState(false);
   const [studioError, setStudioError] = useState('');
-  const [studioNotice, setStudioNotice] = useState('');
+  const [studioProgress, setStudioProgress] = useState('');
   const [previewError, setPreviewError] = useState('');
   const [toast, setToast] = useState('');
   const [activityStorageWarning, setActivityStorageWarning] = useState(false);
@@ -102,7 +104,7 @@ export default function App() {
       setPendingLaunch(null);
       setDeployResult(null);
       setPreviewError('');
-      setStudioNotice('Wallet account or network changed. Re-inspect the Config and prepare a new transaction.');
+      setStudioError('Your wallet account or network changed. Press the button again to prepare a new transaction.');
     };
     const onAccountsChanged = (accounts) => {
       setWalletAddress(Array.isArray(accounts) && accounts[0] ? accounts[0] : null);
@@ -190,28 +192,55 @@ export default function App() {
     setPreviewError('');
   }, []);
 
-  // `idOverride` lets Token Studio inspect a Config it just picked automatically. Button clicks pass an event
-  // object, which is ignored.
-  const onInspectConfig = async (idOverride) => {
-    const configId = typeof idOverride === 'string' ? idOverride : form.configId;
-    onInvalidatePreview();
-    setConfigReview(null);
+  // One button does everything: build the metadata link, find and inspect a launchable Config, prepare the
+  // SDK transaction and open the review page. Nothing is sent to the wallet here.
+  const onCreateToken = async () => {
     setBusy(true);
     setStudioError('');
-    setStudioNotice('');
+    onInvalidatePreview();
     try {
-      const review = await inspectLaunchConfig(configId);
+      const metadataURI = buildMetadataUri({
+        name: form.name, symbol: form.symbol, description: form.description, image: form.logoUrl,
+      });
+
+      let review = null;
+      const cached = readCachedConfigId();
+      if (cached) {
+        setStudioProgress('Checking the token settings on-chain…');
+        try {
+          review = await inspectLaunchConfig(cached);
+        } catch {
+          forgetConfigId();
+          review = null;
+        }
+      }
+      if (!review) {
+        setStudioProgress('Looking for a launchable Config…');
+        const configId = await findLaunchableConfigId((checked) => {
+          setStudioProgress('Looking for a launchable Config… (' + checked + ' checked)');
+        });
+        setStudioProgress('Checking the token settings on-chain…');
+        review = await inspectLaunchConfig(configId);
+      }
+      rememberConfigId(review.configId);
+
       setConfigReview(review);
       setDeploymentStatus(review.deploymentVerification || { status: 'not_run' });
-      setForm((current) => ({ ...current, decimals: String(review.entry.config.tokenDecimals) }));
-      setStudioNotice('Config #' + review.configId + ' passed the implemented checks at confirmed block ' + review.blockNumber + '.');
-      notify('Config inspection and launch checks completed successfully.');
+      const nextForm = {
+        ...form,
+        metadataURI,
+        configId: review.configId,
+        decimals: String(review.entry.config.tokenDecimals),
+      };
+      setForm(nextForm);
+      setPendingLaunch(prepareLaunchPreview(nextForm, review));
+      setDeployResult(null);
+      setPreviewError('');
+      setPage('preview');
     } catch (error) {
-      setConfigReview(null);
-      const message = error?.shortMessage || error?.message || 'Config inspection failed.';
-      setDeploymentStatus({ status: 'error', message });
-      setStudioError(message);
+      setStudioError(error?.shortMessage || error?.message || 'Your token could not be prepared. Please try again.');
     } finally {
+      setStudioProgress('');
       setBusy(false);
     }
   };
@@ -225,7 +254,7 @@ export default function App() {
     }
     setDrafts(next);
     setActiveDraftId(id);
-    notify('Local draft saved for this wallet in this browser.');
+    notify('Draft saved for this wallet in this browser.');
   };
 
   const onNewDraft = () => {
@@ -234,7 +263,6 @@ export default function App() {
     setConfigReview(null);
     onInvalidatePreview();
     setStudioError('');
-    setStudioNotice('');
     setPage('token');
   };
 
@@ -249,13 +277,12 @@ export default function App() {
     setConfigReview(null);
     onInvalidatePreview();
     setStudioError('');
-    setStudioNotice('Draft loaded. Re-inspect its Config before creating a new preview.');
     setPage('token');
   };
 
   const onDeleteDraft = (id) => {
     const draft = drafts.find((item) => item.id === id);
-    if (!window.confirm('Delete the local draft ' + (draft?.name || 'Untitled token') + '?')) return;
+    if (!window.confirm('Delete the draft ' + (draft?.name || 'Untitled token') + '?')) return;
     const next = drafts.filter((item) => item.id !== id);
     if (!persistDrafts(next, owner)) {
       notify('Browser storage is unavailable. The draft was not deleted.');
@@ -263,20 +290,7 @@ export default function App() {
     }
     setDrafts(next);
     if (activeDraftId === id) setActiveDraftId(null);
-    notify('Local draft deleted.');
-  };
-
-  const onPreview = () => {
-    try {
-      setStudioError('');
-      const prepared = prepareLaunchPreview(form, configReview);
-      setPendingLaunch(prepared);
-      setDeployResult(null);
-      setPreviewError('');
-      setPage('preview');
-    } catch (error) {
-      setStudioError(error?.shortMessage || error?.message || 'Launch preview could not be prepared.');
-    }
+    notify('Draft deleted.');
   };
 
   const onSimulate = async () => {
@@ -290,7 +304,7 @@ export default function App() {
         provider.request({ method: 'eth_accounts' }),
       ]);
       const liveChainId = Number.parseInt(chainHex, 16);
-      if (liveChainId !== CHAIN_ID) throw new Error('The active wallet is no longer on GIWA Sepolia (' + CHAIN_ID + '). Switch networks and inspect the Config again.');
+      if (liveChainId !== CHAIN_ID) throw new Error('The active wallet is no longer on GIWA Sepolia (' + CHAIN_ID + '). Switch networks and try again.');
       if (!Array.isArray(accounts) || !accounts.some((address) => address.toLowerCase() === walletAddress?.toLowerCase())) {
         throw new Error('The active wallet account changed. Reconnect and prepare a new transaction.');
       }
@@ -389,7 +403,7 @@ export default function App() {
 
   // Notices are full sentences, so they use sentence case and end with a period.
   const walletNotice = useMemo(() => {
-    if (!walletAddress) return 'Testnet only. Connect your wallet to inspect an on-chain Config and prepare a transaction.';
+    if (!walletAddress) return 'Testnet only. Connect your wallet to create a token.';
     if (walletChainId !== CHAIN_ID) return 'The wallet is connected to chain ' + walletChainId + '. Switch to GIWA Sepolia (' + CHAIN_ID + ') before simulating or signing.';
     return 'Connected to GIWA Sepolia. Your drafts and activity are private to this wallet in this browser.';
   }, [walletAddress, walletChainId]);
@@ -398,12 +412,10 @@ export default function App() {
   switch (page) {
     case 'token':
       content = <TokenStudio
-        form={form} setForm={setForm} configReview={configReview}
+        form={form} setForm={setForm}
         walletAddress={walletAddress} onConnect={onConnect}
-        onInvalidatePreview={onInvalidatePreview}
-        onInvalidateConfigReview={() => { setConfigReview(null); setDeploymentStatus({ status: 'not_run' }); }}
-        onInspectConfig={onInspectConfig} onSaveDraft={onSaveDraft} onPreview={onPreview}
-        busy={busy} error={studioError} notice={studioNotice}
+        onCreateToken={onCreateToken} onSaveDraft={onSaveDraft}
+        busy={busy} progress={studioProgress} error={studioError}
       />;
       break;
     case 'liquidity':
