@@ -33,7 +33,7 @@ npm run preview
 
 - `sdk-exports.test.js` and `sdk-imports.test.js` check that the SDK exports used by the application exist in the pinned SDK build. The second test reads the real `import` statements under `src/`, so it stays accurate as the code changes.
 - `validation.test.js` covers metadata URI, token symbol, token ID and Config eligibility validation.
-- `metadata.test.js` covers the generated metadata link and the metadata endpoint.
+- `metadata.test.js` covers the generated metadata link (including the small embedded logo and the length limit) and the metadata endpoint.
 - `storage.test.js` covers the browser-local drafts and activity journal, including wallet separation and corrupt or unexpected stored data.
 - `og-image.test.js` checks the generated share image and iOS icon (valid PNG, correct size, deterministic output).
 
@@ -48,7 +48,8 @@ The tests cover pure logic only. Wallet connection, signing and on-chain transac
 - **Per-wallet browser storage.** Drafts and the Activity Log are stored in this browser's local storage under the connected wallet's address. Another wallet, even in the same browser, sees only its own data. Before a wallet is connected a separate guest bucket is used. Nothing is sent to a server, and there is no account system or application database.
 - **Your launches only.** The Launchpad lists only the tokens created by the connected wallet. Nothing is scanned until a wallet is connected, and switching or disconnecting the wallet clears the list.
 - **On-chain data is public.** Anyone can read launches, Configs and curves directly from GIWA Sepolia or an Explorer, and the Launchpad can inspect any curve address a person pastes. The application only chooses not to list other people's launches.
-- **Token metadata.** The metadata link stored on-chain points to `api/metadata.js`, which builds the metadata document from the values inside the link (name, symbol, description, optional https logo). The endpoint stores nothing and keeps no logs of its own beyond standard hosting logs. A custom metadata link can be supplied under "More options".
+- **Token metadata is public.** The metadata link stored on-chain points to `api/metadata.js`, which builds the metadata document from the values inside the link (name, symbol, description and the small logo). Because the link is written to the blockchain, the name, symbol and logo are public. The endpoint stores nothing and keeps no logs of its own beyond standard hosting logs.
+- **The remembered Config.** The last Config that passed inspection is remembered in this browser so the next launch is faster. It is public registry information, not personal data, and it is verified again before every launch.
 - Private keys, seed phrases and wallet passwords are never requested or stored.
 
 ## Alignment with the official Ammora reference
@@ -82,10 +83,11 @@ The homepage is designed to make the implementation scope and its verification b
 
 1. Open **Dashboard** and run **Verify Deployment**. This is a read-only check against the selected SDK deployment; it does not request a wallet signature.
 2. Review the pinned SDK version, GIWA Sepolia chain ID, auto-route V4 profile and the supported workflow steps.
-3. Open **Token Studio**. Enter a token name and symbol and, optionally, a logo link. The page finds a launchable Config in the V4 Registry on its own, inspects it on-chain (V4 core, runtime bytecode and Explorer checks) and generates the metadata link. Under "More options" you can read the full Config, pick another Config or supply your own metadata link.
-4. Press **Create My Token** (after connecting a wallet). **Transaction Review** shows the exact SDK-built transaction and tests it on a public RPC automatically before anything is sent to the wallet.
-5. Tick the confirmation and press **Confirm in Wallet**. The wallet prompt opens only after every listed requirement is met; the page lists what is still missing.
-6. After submission, use **Activity** to reconcile the canonical receipt and LaunchCreated event. A submitted hash alone is not represented as a completed launch.
+3. Open **Token Studio**. Enter a token name and symbol and, optionally, choose a photo. The page does no network work while it is open.
+4. Press **Create My Token** (after connecting a wallet). The application builds the metadata link, finds a launchable Config in the V4 Registry (or reuses the remembered one), inspects it on-chain (V4 core, runtime bytecode and Explorer checks) and prepares the SDK-built transaction. This can take up to a minute on the public RPC, with a progress message.
+5. **Transaction Review** summarises the token and tests the transaction on a public RPC automatically. Technical details (transaction payload and the full Config identity) are one click away.
+6. Tick the confirmation and press **Confirm in Wallet**. The wallet prompt opens only after every listed requirement is met; the page lists what is still missing.
+7. After submission, use **Activity** to reconcile the canonical receipt and LaunchCreated event. A submitted hash alone is not represented as a completed launch.
 
 Use a dedicated test wallet on GIWA Sepolia and review the network, Config and transaction details yourself. The interface is not a substitute for independent economic review. Do not use mainnet funds or enter a seed phrase/private key into this application.
 
@@ -93,8 +95,8 @@ Use a dedicated test wallet on GIWA Sepolia and review the network, Config and t
 
 - `src/lib/ammora.js`: SDK deployment selection, rate-limit-aware public RPC client, confirmed-block reads, V4 Config checks, runtime/Explorer verification, calldata construction, simulation, wallet submission and receipt reconciliation for the token launch.
 - `src/lib/launchpad.js`: Config Builder, launch discovery, curve inspection, ALC trading, final fill, migration, ARL swaps and fee claims.
-- `src/lib/configs.js`: read-only scan of the V4 Config Registry used to find a launchable Config.
-- `src/lib/metadata.js` and `api/metadata.js`: the generated token metadata link and the Vercel function that serves it.
+- `src/lib/configs.js`: read-only scan of the V4 Config Registry used to find a launchable Config, plus the remembered Config.
+- `src/lib/metadata.js`, `src/lib/image.js` and `api/metadata.js`: the generated token metadata link, the browser-side photo shrinking and the Vercel function that serves the metadata.
 - `src/lib/wallet.js`: injected EIP-1193 and WalletConnect connection, chain switching and account snapshot.
 - `src/lib/validation.js`: pure validators (metadata URI, token symbol, token ID, Config eligibility) shared by the application and the tests.
 - `src/lib/storage.js`: browser-local drafts and the transaction journal, separated per wallet. There is no application database or private-key custody.
@@ -132,7 +134,7 @@ The following workflows are implemented in the application and exposed through t
 - Config creation and token launch are separate operations. This release does not provide one atomic Config + token + first-buy transaction.
 - The launch and Config Builder paths support concentrated migration mode only (`migrationMode: 0`). Compounding and unknown migration modes are rejected.
 - Config Builder supports WETH-quoted concentrated templates only. It blocks affected Config #6, test-observation Config #10 and the known blocked Config hash.
-- Token logos are referenced by an https link; uploading a photo directly is not available. The automatic metadata link carries the name, symbol, description and logo link, not the image itself.
+- The token logo is the chosen photo, centred, cropped to a square and shrunk in the browser into a small JPEG (roughly 24 to 64 pixels) that travels inside the metadata link, because the launch accepts a link of at most 2048 characters. It is a small logo, not the original photo. Very detailed pictures are shrunk further, or refused with a message. Token Studio chooses the Config automatically and does not offer manual Config or metadata-link entry.
 - ALC and ARL transactions use explicit direct-wallet execution. Aggregation-router and native-route execution are not implemented.
 - Final fill and migration are separate, user-reviewed transactions; the app does not automate the full lifecycle or provide an automated migration-recovery workflow.
 - LP position creation, adding/removing/rebalancing liquidity, vesting administration and AFS fee-split vault administration are not implemented. LP fee claims require the user to supply the position-manager NFT token ID and pool; automatic wallet NFT discovery is not included.
@@ -149,7 +151,7 @@ RPC selection:
 1. `VITE_AMMORA_RPC_URL`, if configured.
 2. The RPC URL published by the selected SDK deployment.
 
-Public RPC reads are serialized (600 ms by default) to reduce request-rate pressure, and a response that reports a rate limit is retried with backoff (1, 2, 4 and 8 seconds). Set `VITE_AMMORA_RPC_INTERVAL_MS` to an integer from 0 to 60000 to override the delay. Optional `.env.local` (see `.env.example`):
+Public RPC reads are serialized (600 ms apart by default) to reduce request-rate pressure, and a response that reports a rate limit is retried with backoff (1, 2, 4 and 8 seconds). Set `VITE_AMMORA_RPC_INTERVAL_MS` to an integer from 0 to 60000 to override the delay; the Vercel project sets it to 250 so that launch preparation is faster. Optional `.env.local` (see `.env.example`):
 
 ~~~bash
 VITE_AMMORA_RPC_URL=
@@ -175,22 +177,23 @@ The bundled manifest is sourced from the official AmmoraLabs/ammora-examples rep
 
 ## Implemented on-chain launch flow
 
-1. Find or enter a Config ID, then read it with `getAmmoraV4ConfigAtBlock` at a confirmed SDK snapshot.
-2. Verify the V4 Config Registry, Launch Factory, Graduation Adapter and Fee Policy through `verifyAmmoraV4CoreAtBlock`.
-3. Reject affected Config #6 and the affected Config hash; require the selected Config to be enabled and explicitly support only `migrationMode: 0` (concentrated). Compounding and unknown modes are refused.
-4. Apply the documented GIWA graduation-readiness gates: quote asset must be the supported WETH path, `migrationBaseThreshold` must equal zero, and `migrationQuoteThreshold` and Config `totalSupply` must be positive. Other quote assets are refused until this app implements the required token-policy/admission checks.
-5. Build launch calldata with `buildCreateAmmoraV4Launch`, using the generated (or custom) metadata link.
-6. Simulate the generated call with viem at the inspected block. This runs automatically when Transaction Review opens with a connected wallet on GIWA Sepolia.
-7. Require one explicit in-app confirmation. The page states that the application does not certify the Config's economics, which remain the person's responsibility to review.
-8. Re-check the live EIP-1193 chain ID and active account immediately before opening the wallet signature prompt. Any wallet, network or payload change resets the confirmation.
-9. Wait for a receipt and parse LaunchCreated with `parseAmmoraV4LaunchCreatedReceipt`. Reconcile emitted Config ID/hash before showing the deployed token and curve addresses.
+1. Build the metadata link from the token name, symbol and logo.
+2. Find a launchable Config (or reuse the remembered one) and read it with `getAmmoraV4ConfigAtBlock` at a confirmed SDK snapshot.
+3. Verify the V4 Config Registry, Launch Factory, Graduation Adapter and Fee Policy through `verifyAmmoraV4CoreAtBlock`.
+4. Reject affected Config #6 and the affected Config hash; require the selected Config to be enabled and explicitly support only `migrationMode: 0` (concentrated). Compounding and unknown modes are refused.
+5. Apply the documented GIWA graduation-readiness gates: quote asset must be the supported WETH path, `migrationBaseThreshold` must equal zero, and `migrationQuoteThreshold` and Config `totalSupply` must be positive. Other quote assets are refused until this app implements the required token-policy/admission checks.
+6. Build launch calldata with `buildCreateAmmoraV4Launch`.
+7. Simulate the generated call with viem at the inspected block. This runs automatically when Transaction Review opens with a connected wallet on GIWA Sepolia.
+8. Require one explicit in-app confirmation. The page states that the application does not certify the Config's economics, which remain the person's responsibility to review.
+9. Re-check the live EIP-1193 chain ID and active account immediately before opening the wallet signature prompt. Any wallet, network or payload change resets the confirmation.
+10. Wait for a receipt and parse LaunchCreated with `parseAmmoraV4LaunchCreatedReceipt`. Reconcile emitted Config ID/hash before showing the deployed token and curve addresses.
 
 Private keys are never requested or stored.
 
 ## Current boundaries
 
 - **Config inspection and token + pre-graduation curve creation use the documented SDK flow.** Config Builder is a separate on-chain Config transaction; wallet signing is performed by the connected wallet provider.
-- Token Studio and Transaction Review display the full SDK Config, curve segments and key recipient identities. The launch path blocks unsupported quote assets, non-zero `migrationBaseThreshold`, non-positive quote threshold/total supply, affected or disabled Configs, and non-concentrated migration modes.
+- Transaction Review offers the full SDK Config, curve segments and key recipient identities under Technical details. The launch path blocks unsupported quote assets, non-zero `migrationBaseThreshold`, non-positive quote threshold/total supply, affected or disabled Configs, and non-concentrated migration modes.
 - The Config chosen automatically is the newest one that passes the launch gates; it is not a recommendation. Its sale-plus-graduation budget, fee recipients, LP allocation, permanent locks and vesting are the person's to review. This is not an automated economic-readiness proof.
 - **Config #6 is blocked** for new launches even when enabled. An enabled Config is not automatically economically safe.
 - The Config Policy view (Launchpad → Config Policy) shows Config data returned by the SDK. It does not fabricate balances, reserves, LP positions, quotes or estimated amounts; live pool operations are handled separately in the Curve Terminal after a curve is migrated.

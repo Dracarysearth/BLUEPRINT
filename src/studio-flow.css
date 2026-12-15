@@ -1,6 +1,11 @@
-/* Token Studio flow: logo field, Config status, optional sections and inline field feedback. */
-.logo-row { display: flex; align-items: center; gap: 14px; }
-.logo-row input { flex: 1 1 auto; min-width: 0; }
+/* Token Studio: one small form. */
+.simple-create { max-width: 640px; margin-inline: auto; width: 100%; display: grid; gap: 18px; }
+.simple-create-logo { display: flex; align-items: center; gap: 18px; }
+.simple-create-logo-actions { display: grid; gap: 8px; justify-items: start; }
+.simple-create-logo-actions small { color: #8ea3b6; font-size: 12.5px; }
+.simple-create-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.simple-create-actions { display: grid; gap: 10px; justify-items: center; }
+
 .logo-preview {
   flex: 0 0 auto;
   width: 56px;
@@ -10,16 +15,8 @@
   background: rgba(10, 25, 42, .6);
   object-fit: cover;
 }
+.logo-preview--large { width: 88px; height: 88px; border-radius: 22px; }
 .logo-preview--empty { display: grid; place-items: center; color: #6f88a0; }
-.token-logo {
-  width: 76px;
-  height: 76px;
-  margin: 0 auto;
-  border: 1px solid rgba(105, 204, 255, .4);
-  border-radius: 50%;
-  object-fit: cover;
-  background: rgba(10, 25, 42, .6);
-}
 
 .config-status {
   display: flex;
@@ -35,7 +32,18 @@
   line-height: 1.5;
 }
 .config-status > span { flex: 1 1 220px; min-width: 0; }
-.config-status.is-ready { border-color: rgba(70, 200, 140, .45); }
+
+.text-button {
+  padding: 4px 6px;
+  border: 0;
+  background: transparent;
+  color: #8fdcff;
+  font-size: 13px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.text-button:disabled { color: #6f88a0; cursor: default; text-decoration: none; }
 
 .studio-help {
   margin-top: 14px;
@@ -54,4 +62,7 @@
   line-height: 1.5;
 }
 
-.studio-grid input[readonly] { opacity: .75; cursor: default; }
+@media (max-width: 560px) {
+  .simple-create-fields { grid-template-columns: minmax(0, 1fr); }
+  .simple-create-logo { flex-direction: column; align-items: flex-start; }
+}
