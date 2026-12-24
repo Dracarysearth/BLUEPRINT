@@ -37,6 +37,13 @@ test('the generated link passes the launch validator and stays short', () => {
   assert.ok(uri.length < 2048);
 });
 
+test('a stored-picture address of the kind the upload returns fits comfortably', () => {
+  const image = 'https://abcdefghij1234.public.blob.vercel-storage.com/logos/logo-AbCdEfGhIjKlMnOpQrStUvWxYz123456.jpg';
+  const uri = buildMetadataUri({ name: 'Blue Current', symbol: 'BLUE', description: 'x'.repeat(280), image });
+  assert.ok(uri.length < 1000);
+  assert.equal(metadataFromQuery(Object.fromEntries(new URL(uri).searchParams)).image, image);
+});
+
 test('the logo is optional and the description is optional', () => {
   const doc = buildMetadataDocument({ name: 'Blue Current', symbol: 'BLUE' });
   assert.deepEqual(doc, { name: 'Blue Current', symbol: 'BLUE', description: '' });
@@ -56,28 +63,16 @@ test('invalid names, symbols, descriptions and logos are rejected', () => {
   assert.equal(normalizeImageUrl('   '), '');
 });
 
-test('a small embedded JPEG logo is accepted and survives the metadata link', () => {
-  const jpeg = 'data:image/jpeg;base64,' + 'A'.repeat(700) + '+/==';
-  assert.equal(normalizeImageUrl(jpeg), jpeg);
-  const uri = buildMetadataUri({ name: 'Blue Current', symbol: 'BLUE', image: jpeg });
-  assert.ok(uri.length <= 2000);
-  assert.equal(validateMetadataUri(uri), uri);
-  const doc = metadataFromQuery(Object.fromEntries(new URL(uri).searchParams));
-  assert.equal(doc.image, jpeg);
-});
-
-test('other embedded pictures, scripts and oversized logos are rejected', () => {
-  assert.throws(() => normalizeImageUrl('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='), /JPEG/);
-  assert.throws(() => normalizeImageUrl('data:image/png;base64,AAAA'), /JPEG/);
-  assert.throws(() => normalizeImageUrl('data:text/html;base64,PHNjcmlwdD4='), /JPEG/);
-  assert.throws(() => normalizeImageUrl('data:image/jpeg;base64,' + 'A'.repeat(1300)), /JPEG/);
-  assert.throws(() => normalizeImageUrl('data:image/jpeg;base64,not base64!'), /JPEG/);
+test('embedded data pictures are rejected; logos are stored and referenced by https link', () => {
+  assert.throws(() => normalizeImageUrl('data:image/jpeg;base64,AAAA'), /https/);
+  assert.throws(() => normalizeImageUrl('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='), /https/);
+  assert.throws(() => normalizeImageUrl('data:text/html;base64,PHNjcmlwdD4='), /https/);
 });
 
 test('a link that would exceed the on-chain limit is refused with a clear message', () => {
-  const jpeg = 'data:image/jpeg;base64,' + 'A'.repeat(1150);
+  const image = 'https://example.com/' + 'a'.repeat(560);
   assert.throws(
-    () => buildMetadataUri({ name: '\u00e9'.repeat(64), symbol: 'BLUE', description: '\u00e9'.repeat(280), image: jpeg }),
+    () => buildMetadataUri({ name: '\u00e9'.repeat(64), symbol: 'BLUE', description: '\u00e9'.repeat(280), image }),
     /too long/,
   );
 });

@@ -2,14 +2,15 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Panel, SectionTitle, Field, Button } from '../components/Primitives.jsx';
 import Icon from '../components/Icons.jsx';
 import { normalizeImageUrl } from '../lib/metadata.js';
-import { photoToTinyLogo } from '../lib/image.js';
+import { preparePhoto, uploadLogo } from '../lib/image.js';
 import { isValidTokenSymbol } from '../lib/validation.js';
 
-// The whole page is one small form. It does no network work until the button is pressed.
+// The whole page is one small form. It does no network work until a photo is chosen or the button is pressed.
 export default function TokenStudio({
   form, setForm, walletAddress, onConnect, onCreateToken, onSaveDraft, busy, progress, error,
 }) {
   const [photoError, setPhotoError] = useState('');
+  const [uploading, setUploading] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const fileInput = useRef(null);
 
@@ -22,17 +23,21 @@ export default function TokenStudio({
 
   const nameOk = form.name.trim().length >= 2;
   const symbolOk = isValidTokenSymbol(form.symbol);
-  const ready = nameOk && symbolOk && !logoError;
+  const ready = nameOk && symbolOk && !logoError && !uploading;
 
   const choosePhoto = async (event) => {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
     setPhotoError('');
+    setUploading(true);
     try {
-      update('logoUrl', await photoToTinyLogo(file));
+      const picture = await preparePhoto(file);
+      update('logoUrl', await uploadLogo(picture));
     } catch (cause) {
       setPhotoError(cause?.message || 'This picture could not be used.');
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -55,9 +60,9 @@ export default function TokenStudio({
             : <span className="logo-preview logo-preview--large logo-preview--empty" aria-hidden="true"><Icon name="token" size={30} /></span>}
           <div className="simple-create-logo-actions">
             <input ref={fileInput} type="file" accept="image/*" onChange={choosePhoto} hidden />
-            <Button variant="secondary" onClick={() => fileInput.current?.click()} icon="plus">{logo ? 'Change Photo' : 'Choose a Photo'}</Button>
-            {logo && <button type="button" className="text-button" onClick={() => update('logoUrl', '')}>Remove</button>}
-            <small>Optional. Your photo is shrunk into a small logo.</small>
+            <Button variant="secondary" onClick={() => fileInput.current?.click()} disabled={uploading} icon="plus">{uploading ? 'Uploading…' : logo ? 'Change Photo' : 'Choose a Photo'}</Button>
+            {logo && !uploading && <button type="button" className="text-button" onClick={() => update('logoUrl', '')}>Remove</button>}
+            <small>Optional. Your picture is stored publicly so wallets and explorers can show it.</small>
           </div>
         </div>
         {(photoError || logoError) && <div className="field-feedback" role="alert">{photoError || logoError}</div>}
