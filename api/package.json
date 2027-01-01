@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "Dependencies of the Vercel functions in this folder.",
+  "dependencies": {
+    "@vercel/blob": "^3.0.1"
+  }
+}

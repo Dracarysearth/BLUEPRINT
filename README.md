@@ -19,7 +19,7 @@ npm install
 npm run dev
 ~~~
 
-The local Vite server prints its URL (normally http://localhost:5173). The token metadata endpoint (`api/metadata.js`) is a Vercel function and is only available on a Vercel deployment or with `vercel dev`.
+The local Vite server prints its URL (normally http://localhost:5173). The token metadata and logo upload endpoints (`api/`) are Vercel functions and are only available on a Vercel deployment or with `vercel dev`.
 
 ## Tests and production build
 
@@ -33,7 +33,8 @@ npm run preview
 
 - `sdk-exports.test.js` and `sdk-imports.test.js` check that the SDK exports used by the application exist in the pinned SDK build. The second test reads the real `import` statements under `src/`, so it stays accurate as the code changes.
 - `validation.test.js` covers metadata URI, token symbol, token ID and Config eligibility validation.
-- `metadata.test.js` covers the generated metadata link (including the small embedded logo and the length limit) and the metadata endpoint.
+- `metadata.test.js` covers the generated metadata link, its length limit and the metadata endpoint.
+- `upload.test.js` covers picture type detection by file signature and the upload rate limiter.
 - `storage.test.js` covers the browser-local drafts and activity journal, including wallet separation and corrupt or unexpected stored data.
 - `og-image.test.js` checks the generated share image and iOS icon (valid PNG, correct size, deterministic output).
 
@@ -41,14 +42,15 @@ npm run preview
 
 GitHub Actions (`.github/workflows/build.yml`) runs `npm ci`, `npm test` and `npm run build` on every push to `main` and every pull request against `main`.
 
-The tests cover pure logic only. Wallet connection, signing and on-chain transactions need a real wallet and GIWA Sepolia test funds and are not covered by automated tests.
+The tests cover pure logic only. Wallet connection, signing, picture upload to storage and on-chain transactions need a real wallet, storage and GIWA Sepolia test funds and are not covered by automated tests.
 
 ## Privacy and data handling
 
-- **Per-wallet browser storage.** Drafts and the Activity Log are stored in this browser's local storage under the connected wallet's address. Another wallet, even in the same browser, sees only its own data. Before a wallet is connected a separate guest bucket is used. Nothing is sent to a server, and there is no account system or application database.
+- **Per-wallet browser storage.** Drafts and the Activity Log are stored in this browser's local storage under the connected wallet's address. Another wallet, even in the same browser, sees only its own data. Before a wallet is connected a separate guest bucket is used. There is no account system or application database.
 - **Your launches only.** The Launchpad lists only the tokens created by the connected wallet. Nothing is scanned until a wallet is connected, and switching or disconnecting the wallet clears the list.
 - **On-chain data is public.** Anyone can read launches, Configs and curves directly from GIWA Sepolia or an Explorer, and the Launchpad can inspect any curve address a person pastes. The application only chooses not to list other people's launches.
-- **Token metadata is public.** The metadata link stored on-chain points to `api/metadata.js`, which builds the metadata document from the values inside the link (name, symbol, description and the small logo). Because the link is written to the blockchain, the name, symbol and logo are public. The endpoint stores nothing and keeps no logs of its own beyond standard hosting logs.
+- **Uploaded pictures are public.** A chosen logo is shrunk in the browser (at most 256 × 256 pixels, JPEG) and uploaded to a public Vercel Blob store so wallets and explorers can show it. Anyone with the address can view it, and the application has no way to delete it afterwards. Only JPEG, PNG and WebP files up to 256 KB are accepted, checked by file signature, at most 10 uploads per hour per visitor (best effort), and only from this site.
+- **Token metadata is public.** The metadata link stored on-chain points to `api/metadata.js`, which builds the metadata document from the values inside the link (name, symbol, description and the logo address). Because the link is written to the blockchain, the name, symbol and logo are public. The endpoint stores nothing.
 - **The remembered Config.** The last Config that passed inspection is remembered in this browser so the next launch is faster. It is public registry information, not personal data, and it is verified again before every launch.
 - Private keys, seed phrases and wallet passwords are never requested or stored.
 
@@ -83,7 +85,7 @@ The homepage is designed to make the implementation scope and its verification b
 
 1. Open **Dashboard** and run **Verify Deployment**. This is a read-only check against the selected SDK deployment; it does not request a wallet signature.
 2. Review the pinned SDK version, GIWA Sepolia chain ID, auto-route V4 profile and the supported workflow steps.
-3. Open **Token Studio**. Enter a token name and symbol and, optionally, choose a photo. The page does no network work while it is open.
+3. Open **Token Studio**. Enter a token name and symbol and, optionally, choose a photo (it is shrunk and uploaded when chosen). The page does no other network work while it is open.
 4. Press **Create My Token** (after connecting a wallet). The application builds the metadata link, finds a launchable Config in the V4 Registry (or reuses the remembered one), inspects it on-chain (V4 core, runtime bytecode and Explorer checks) and prepares the SDK-built transaction. This can take up to a minute on the public RPC, with a progress message.
 5. **Transaction Review** summarises the token and tests the transaction on a public RPC automatically. Technical details (transaction payload and the full Config identity) are one click away.
 6. Tick the confirmation and press **Confirm in Wallet**. The wallet prompt opens only after every listed requirement is met; the page lists what is still missing.
@@ -96,7 +98,8 @@ Use a dedicated test wallet on GIWA Sepolia and review the network, Config and t
 - `src/lib/ammora.js`: SDK deployment selection, rate-limit-aware public RPC client, confirmed-block reads, V4 Config checks, runtime/Explorer verification, calldata construction, simulation, wallet submission and receipt reconciliation for the token launch.
 - `src/lib/launchpad.js`: Config Builder, launch discovery, curve inspection, ALC trading, final fill, migration, ARL swaps and fee claims.
 - `src/lib/configs.js`: read-only scan of the V4 Config Registry used to find a launchable Config, plus the remembered Config.
-- `src/lib/metadata.js`, `src/lib/image.js` and `api/metadata.js`: the generated token metadata link, the browser-side photo shrinking and the Vercel function that serves the metadata.
+- `src/lib/metadata.js` and `api/metadata.js`: the generated token metadata link and the Vercel function that serves it.
+- `src/lib/image.js`, `src/lib/upload.js` and `api/upload-logo.js`: browser-side photo shrinking and upload, the pure upload checks, and the Vercel function that validates a picture and stores it in Vercel Blob. `api/package.json` holds the function's dependency (`@vercel/blob`); a `GET` on `/api/upload-logo` reports whether storage is configured.
 - `src/lib/wallet.js`: injected EIP-1193 and WalletConnect connection, chain switching and account snapshot.
 - `src/lib/validation.js`: pure validators (metadata URI, token symbol, token ID, Config eligibility) shared by the application and the tests.
 - `src/lib/storage.js`: browser-local drafts and the transaction journal, separated per wallet. There is no application database or private-key custody.
@@ -134,7 +137,7 @@ The following workflows are implemented in the application and exposed through t
 - Config creation and token launch are separate operations. This release does not provide one atomic Config + token + first-buy transaction.
 - The launch and Config Builder paths support concentrated migration mode only (`migrationMode: 0`). Compounding and unknown migration modes are rejected.
 - Config Builder supports WETH-quoted concentrated templates only. It blocks affected Config #6, test-observation Config #10 and the known blocked Config hash.
-- The token logo is the chosen photo, centred, cropped to a square and shrunk in the browser into a small JPEG (roughly 24 to 64 pixels) that travels inside the metadata link, because the launch accepts a link of at most 2048 characters. It is a small logo, not the original photo. Very detailed pictures are shrunk further, or refused with a message. Token Studio chooses the Config automatically and does not offer manual Config or metadata-link entry.
+- The token logo is the chosen photo, centred, cropped to a square and shrunk to at most 256 × 256 pixels (JPEG) before it is uploaded. It is a logo-sized copy, not the original photo. Uploaded pictures cannot be deleted by the application. Token Studio chooses the Config automatically and does not offer manual Config or metadata-link entry.
 - ALC and ARL transactions use explicit direct-wallet execution. Aggregation-router and native-route execution are not implemented.
 - Final fill and migration are separate, user-reviewed transactions; the app does not automate the full lifecycle or provide an automated migration-recovery workflow.
 - LP position creation, adding/removing/rebalancing liquidity, vesting administration and AFS fee-split vault administration are not implemented. LP fee claims require the user to supply the position-manager NFT token ID and pool; automatic wallet NFT discovery is not included.
@@ -207,7 +210,7 @@ Production: https://blueprint-ammora.vercel.app
 
 The dashboard links to the official Ammora launchpad guide and public SDK example repository for reviewers. This repository is an independent community build and does not claim official Ammora endorsement or distribute competition SBTs.
 
-The GitHub repository is linked to Vercel. Merges to `main` create production deployments and pull requests create preview deployments. Framework: Vite; build command: `npm run build`; output directory: `dist`; Node.js: 24.x. The `api/` folder is deployed as a Vercel function. Configure `VITE_AMMORA_RPC_URL` only when an approved RPC override is needed, and `VITE_WALLETCONNECT_PROJECT_ID` to enable mobile wallets. Redeploy after changing environment variables.
+The GitHub repository is linked to Vercel. Merges to `main` create production deployments and pull requests create preview deployments. Framework: Vite; build command: `npm run build`; output directory: `dist`; Node.js: 24.x. The `api/` folder is deployed as Vercel functions and installs its own dependencies from `api/package.json`. Logo uploads need a public Vercel Blob store connected to the project, which provides the `BLOB_READ_WRITE_TOKEN` environment variable; without it, picture upload reports that it is unavailable and tokens can still be created without a logo. Configure `VITE_AMMORA_RPC_URL` only when an approved RPC override is needed, and `VITE_WALLETCONNECT_PROJECT_ID` to enable mobile wallets. Redeploy after changing environment variables.
 
 ## Official references
 
